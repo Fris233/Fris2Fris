@@ -37,6 +37,9 @@ fn main() {
     let mut pool_vec: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new((0u8..=(protocol::NumberOfChunks-1) as u8).collect()));
     let thread_pool_vec = Arc::clone(&pool_vec);
 
+    let mut startSignalReceived = Arc::new(AtomicBool::new(false));
+    let thread_startSignalReceived = Arc::clone(&startSignalReceived);
+
     let mut requestingFromServer = Arc::new(AtomicBool::new(false));
     let thread_requestingFromServer = Arc::clone(&requestingFromServer);
     let chunkRequestedFromServer = Arc::new(AtomicU8::new(0));
@@ -55,7 +58,9 @@ fn main() {
 
     let mut requestsSentToPeers: u16 = 0;
     let mut requestsSentToServer: u16 = 0;
-    let mut startTime: Instant;
+
+    let mut startTime: Arc<Mutex<Instant>> = Arc::new(Mutex::new(Instant::now()));
+    let thread_startTime = Arc::clone(&startTime);
 
     /* endregion */
 
@@ -95,6 +100,7 @@ fn main() {
     }
     /* endregion */
 
+    /*
     /* region AwaitStart */
     loop {
         let buffer = &mut [0; protocol::PacketSize as usize];
@@ -134,6 +140,7 @@ fn main() {
         }
     }
     /* endregion */
+    */
 
     /* region Listener */
     let capturedPeerId = peerId;
@@ -279,6 +286,46 @@ fn main() {
                             continue;
                         }
                         /* endregion */
+
+                        /* region START_SIGNAL */
+                        if buffer[2] == protocol::MessageType::START_SIGNAL as u8 {
+                            if(!thread_startSignalReceived.load(Ordering::SeqCst)) {
+                                thread_startSignalReceived.store(true, Ordering::SeqCst);
+                                let mut guard_startTime = thread_startTime.lock().unwrap();
+                                *guard_startTime = Instant::now();
+                                println!("Received Start Signal from {}", sender);
+                                let payloadLength = ((buffer[5] as u16) << 8) | buffer[6] as u16;
+                                let mut guard_peers = thread_peers.lock().unwrap();
+                                for i in 0..payloadLength as usize / 7 {
+                                    let id = buffer[16 + i*7];
+                                    if id == peerId {
+                                        continue;
+                                    }
+                                    let addr = SocketAddr::new(
+                                        IpAddr::V4(Ipv4Addr::new(buffer[16+i*7+1], buffer[16+i*7+2], buffer[16+i*7+3], buffer[16+i*7+4])),
+                                        ((buffer[16+i*7+5] as u16) << 8) | buffer[16+i*7+6] as u16
+                                    );
+                                    guard_peers.push(Reverse(Peer {
+                                        rtt: u16::MAX,
+                                        id,
+                                        addr,
+                                        chunkBitMap: [0; protocol::NumberOfChunks as usize/8],
+                                        lastSentHeartbeat: Instant::now()
+                                    }));
+                                }
+                            }
+
+                            let mut message = vec![0u8; protocol::HeaderSize];
+                            protocol::CreateMessage(&mut message, protocol::MessageType::START_SIGNAL_RESPONSE, 0, capturedPeerId, 0, &mut vec![]);
+
+                            match thread_socket.send_to(&*message, sender) {
+                                _ => {}
+                            }
+                            println!("Sent Start Signal Acknowledgement!");
+
+                            continue;
+                        }
+                        /* endregion */
                     }
                 }
                 Err(_) => {
@@ -287,6 +334,8 @@ fn main() {
         }
     });
     /* endregion */
+
+    while(!startSignalReceived.load(Ordering::SeqCst)) {thread::sleep(Duration::from_millis(5));}
 
     /* region Initial Heartbeats */
     {
@@ -326,7 +375,8 @@ fn main() {
         /* region Finished */
         if rarestChunk.0 == true {
             //TODO: Finished getting all chunks, will probably send some signal to the server here?
-            let timeTaken = startTime.elapsed().as_millis();
+            let guard_startTime = startTime.lock().unwrap();
+            let timeTaken = guard_startTime.elapsed().as_millis();
 
             println!("Data (64x64 grid):");
             let guard_data = data.lock().unwrap();

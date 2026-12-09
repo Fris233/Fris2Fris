@@ -1,20 +1,23 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 use ratelimit::Ratelimiter;
 use rand::{SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::Rng;
 use Fris2Fris::protocol;
 
+struct Peer {
+    id: u8,
+    addr: [u8; 6],
+    started: bool,
+    lastSentStartSignal: Instant
+}
+
 fn main() {
-    let rateLimiter = Ratelimiter::builder(6250).build().unwrap();
-    let AwaitRateLimit = |messageSize: u64| {
-        while let Err(err) = rateLimiter.try_wait_n(messageSize) {
-            if let ratelimit::TryWaitError::Insufficient(negative_duration) = err {
-                std::thread::sleep(negative_duration);
-            }
-        }
-    };
 
     /* region Data Generation */
     let chunks = & mut [[0; protocol::ChunkSize]; protocol::NumberOfChunks as usize];
@@ -30,12 +33,58 @@ fn main() {
     println!();
     /* endregion */
 
-    let mut numberOfChunksSent: u16 = 0;
-    let mut peers: HashMap<u8, [u8; 6]> = HashMap::new(); //TODO: Handle peers disconnecting
-    let mut currPeerID:u8 = 0;
+    /* region Declarations */
+    let rateLimiter = Arc::new(Ratelimiter::builder(6250).build().unwrap());
+    let thread_rateLimiter = Arc::clone(&rateLimiter);
 
-    let listener = UdpSocket::bind("127.0.0.1:9000").unwrap();
+
+    let mut numberOfChunksSent: u16 = 0;
+
+    let mut started = Arc::new(AtomicBool::new(false));
+    let thread_started = Arc::clone(&started);
+
+    let mut peers: Arc<Mutex<Vec<Peer>>> = Arc::new(Mutex::new(Vec::new())); //TODO: Handle peers disconnecting (maybe?)
+    let thread_peers = Arc::clone(&peers);
+
+    let mut currPeerID: u8 = 0;
+
+    let listener = Arc::new(UdpSocket::bind("127.0.0.1:9000").unwrap());
+    let thread_listener = Arc::clone(&listener);
+
     println!("Listening on {}", listener.local_addr().unwrap());
+    /* endregion */
+
+    /* region Start Signal Thread */
+    let startSignalThread = thread::spawn(move || {
+        while(!thread_started.load(Ordering::SeqCst)) {thread::sleep(Duration::from_millis(5));}
+        loop {
+            let mut guard_peers = thread_peers.lock().unwrap();
+            let peerCount = guard_peers.len();
+            for i in 0..peerCount {
+                if (guard_peers[i].started || guard_peers[i].lastSentStartSignal.elapsed().as_millis() < protocol::Timeout as u128) { continue; }
+
+                let payloadSize: u16 = peerCount as u16 * 7;
+
+                let mut message = vec![0; protocol::HeaderSize + payloadSize as usize];
+                let mut data = vec![0; payloadSize as usize];
+                for i in 0..peerCount {
+                    data[i * 7] = guard_peers[i].id;
+                    data[i * 7 + 1..i * 7 + 7].copy_from_slice(guard_peers[i].addr[0..6].as_ref());
+                }
+
+                protocol::CreateMessage(&mut message, protocol::MessageType::START_SIGNAL, 0, 0, payloadSize, &mut data);
+
+                AwaitRateLimit(&thread_rateLimiter, message.len() as u64);
+
+                thread_listener.send_to(&*message, SocketAddr::new(IpAddr::V4(Ipv4Addr::new(guard_peers[i].addr[0], guard_peers[i].addr[1], guard_peers[i].addr[2], guard_peers[i].addr[3])), ((guard_peers[i].addr[4] as u16) << 8) | guard_peers[i].addr[5] as u16)).unwrap();
+                guard_peers[i].lastSentStartSignal = Instant::now();
+                println!("Sent Start Signal to peer {}!", guard_peers[i].id);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    /* endregion */
+
     loop {
         let mut buffer = [0; protocol::PacketSize];
         let (size, sender) = listener.recv_from(&mut buffer).unwrap();
@@ -44,65 +93,37 @@ fn main() {
 
             /* region HANDSHAKE */
             if buffer[2] == protocol::MessageType::HANDSHAKE as u8 {
+                let mut peerID: u8 = 0;
+                {
+                    let mut guard_peers = peers.lock().unwrap();
 
-                currPeerID += 1; //TODO: If the handshake response is lost, some issues will occur!
+                    let senderAddr = socket_to_bytes(sender).unwrap();
+                    for peer in guard_peers.iter() {
+                        if peer.addr == senderAddr {
+                            peerID = peer.id;
+                            break;
+                        }
+                    }
+
+                    if peerID == 0 {
+                        currPeerID += 1;
+                        peerID = currPeerID;
+                        guard_peers.push(Peer {id: peerID, addr: senderAddr, started: false, lastSentStartSignal: Instant::now() - Duration::from_millis(protocol::Timeout as u64)});
+
+                        if (peerID == 4) {
+                            started.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
 
                 let mut message = vec![0u8; protocol::HeaderSize + 1];
-                protocol::CreateMessage(&mut message, protocol::MessageType::HANDSHAKE_RESPONSE, 0, 0, 1, &mut vec![currPeerID]);
+                protocol::CreateMessage(&mut message, protocol::MessageType::HANDSHAKE_RESPONSE, 0, 0, 1, &mut vec![peerID]);
 
-                AwaitRateLimit(message.len() as u64);
+                AwaitRateLimit(&rateLimiter, message.len() as u64);
 
                 listener.send_to(&*message, sender).unwrap();
-                println!("Sent Handshake response to peer {}!", currPeerID);
+                println!("Sent Handshake response to peer {}!", peerID);
 
-                let mut isFound: bool = false;
-                let senderAddr = socket_to_bytes(sender).unwrap();
-                for (_, addr) in peers.iter() {
-                    if addr == &senderAddr{
-                        isFound = true;
-                        break;
-                    }
-                }
-                if !isFound {
-                    peers.insert(currPeerID, senderAddr);
-                }
-                if peers.len() == 4 {
-                    for (id, peer) in peers.iter() {
-                        let payloadSize: u16 = peers.len() as u16 * 7;
-
-                        let mut message = vec![0; protocol::HeaderSize + payloadSize as usize];
-                        let mut data = vec![0; payloadSize as usize];
-                        for (i, (id, addr)) in peers.iter().enumerate() {
-                            data[i*7] = *id;
-                            data[i*7+1..i*7+7].copy_from_slice(addr[0..6].as_ref());
-                        }
-
-                        protocol::CreateMessage(&mut message, protocol::MessageType::START_SIGNAL, 0, 0, payloadSize, &mut data);
-
-                        AwaitRateLimit(message.len() as u64);
-
-                        listener.send_to(&*message, SocketAddr::new(IpAddr::V4(Ipv4Addr::new(peer[0], peer[1], peer[2], peer[3])), ((peer[4] as u16)<<8) | peer[5] as u16)).unwrap();
-                        println!("Sent Start Signal to peer {}!", id);
-                    }
-                    continue;
-                }
-                if currPeerID > 4{
-                    let payloadSize: u16 = peers.len() as u16 * 7;
-
-                    let mut message = vec![0; protocol::HeaderSize + payloadSize as usize];
-                    let mut data = vec![0; payloadSize as usize];
-                    for (i, (id, addr)) in peers.iter().enumerate() {
-                        data[i*7] = *id;
-                        data[i*7+1..i*7+7].copy_from_slice(addr[0..6].as_ref());
-                    }
-
-                    protocol::CreateMessage(&mut message, protocol::MessageType::START_SIGNAL, 0, 0, payloadSize, &mut data);
-
-                    AwaitRateLimit(message.len() as u64);
-
-                    listener.send_to(&*message, sender).unwrap();
-                    println!("Sent Start Signal to peer {}!", currPeerID);
-                }
                 continue;
             }
             /* endregion */
@@ -114,11 +135,25 @@ fn main() {
                 let mut message = vec![0; protocol::HeaderSize + protocol::ChunkSize];
                 protocol::CreateMessage(&mut message, protocol::MessageType::CHUNK_RESPONSE, selectedChunk, 0, protocol::ChunkSize as u16, &mut Vec::from(chunks[selectedChunk as usize]));
 
-                AwaitRateLimit(message.len() as u64);
+                AwaitRateLimit(&rateLimiter, message.len() as u64);
 
                 listener.send_to(&*message, sender).unwrap();
                 numberOfChunksSent += 1;
                 println!("Sent Chunk {} to peer {}! Server has now sent a total of {} chunks", selectedChunk, buffer[4], numberOfChunksSent);
+            }
+            /* endregion */
+
+            /* region START_SIGNAL_RESPONSE */
+            if buffer[2] == protocol::MessageType::START_SIGNAL_RESPONSE as u8 {
+                let peerID = buffer[4];
+                let mut guard_peers = peers.lock().unwrap();
+                for peer in guard_peers.iter_mut() {
+                    if peer.id == peerID {
+                        peer.started = true;
+                        break;
+                    }
+                }
+                println!("Received Start Signal Response from peer {}!", peerID);
             }
             /* endregion */
         }
@@ -141,6 +176,14 @@ fn socket_to_bytes(addr: SocketAddr) -> Option<[u8; 6]> {
             Some([ip[0], ip[1], ip[2], ip[3], port[0], port[1]])
         }
         SocketAddr::V6(_) => None,
+    }
+}
+
+fn AwaitRateLimit(rateLimiter: &Ratelimiter, messageSize: u64) {
+    while let Err(err) = rateLimiter.try_wait_n(messageSize) {
+        if let ratelimit::TryWaitError::Insufficient(negative_duration) = err {
+            thread::sleep(negative_duration);
+        }
     }
 }
 /* endregion */
