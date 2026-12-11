@@ -3,7 +3,7 @@ use std::collections::BinaryHeap;
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::{io, thread};
 use std::time::{Duration, Instant};
 use rand::seq::SliceRandom;
@@ -11,22 +11,26 @@ use Fris2Fris::protocol;
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd, Copy, Clone)]
 struct Peer {
-    rtt: u16,
+    rtt: u32,
     id: u8,
     addr: SocketAddr,
     chunkBitMap: [u8; protocol::NumberOfChunks as usize/8],
     lastSentHeartbeat: Instant,
+    consecutiveTimeouts: u8
 }
 const SERVER_ADDR: &str = "127.0.0.1:9000";
 fn main() {
     /* region Definitions */
     let serverAddr: SocketAddr = SERVER_ADDR.parse().unwrap();
+
     let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").unwrap());
     let thread_socket = Arc::clone(&socket);
+    let heartbeatThread_socket = Arc::clone(&socket);
 
     let mut peerId: u8 = 0;
     let peers: Arc<Mutex<BinaryHeap<Reverse<Peer>>>> = Arc::new(Mutex::new(BinaryHeap::new()));
     let thread_peers = Arc::clone(&peers);
+    let heartbeatThread_peers = Arc::clone(&peers);
 
     let data = Arc::new(Mutex::new([[0u8; protocol::ChunkSize as usize]; protocol::NumberOfChunks as usize]));
     let thread_data = Arc::clone(&data);
@@ -45,8 +49,14 @@ fn main() {
     let chunkRequestedFromServer = Arc::new(AtomicU8::new(0));
     let thread_chunkRequestedFromServer = Arc::clone(&chunkRequestedFromServer);
 
-    let timeSinceLastRequest = &mut [Instant::now() - Duration::from_millis(protocol::Timeout as u64); protocol::NumberOfChunks as usize];
+    let timeSinceLastRequest = Arc::new(Mutex::new([(0u8, Instant::now() - Duration::from_millis(protocol::Timeout as u64)); protocol::NumberOfChunks as usize]));
+    let thread_timeSinceLastRequest = Arc::clone(&timeSinceLastRequest);
 
+    let done = Arc::new(AtomicBool::new(false));
+    let thread_done = Arc::clone(&done);
+    /* endregion */
+
+    /* region Metrics */
     let duplicatesReceived = Arc::new(AtomicU16::new(0));
     let thread_duplicatesReceived = Arc::clone(&duplicatesReceived);
 
@@ -56,33 +66,47 @@ fn main() {
     let chunksFromServer = Arc::new(AtomicU16::new(0));
     let thread_chunksFromServer = Arc::clone(&chunksFromServer);
 
+    let chunksFromPeers = Arc::new(AtomicU16::new(0));
+    let thread_chunksFromPeers = Arc::clone(&chunksFromPeers);
+
+    let signalingOverheadBytes = Arc::new(AtomicU64::new(0));
+    let thread_signalingOverheadBytes = Arc::clone(&signalingOverheadBytes);
+    let heartbeatThread_signalingOverheadBytes = Arc::clone(&signalingOverheadBytes);
+
+    let chunkDataMessageBytes = Arc::new(AtomicU64::new(0));
+    let thread_chunkDataMessageBytes = Arc::clone(&chunkDataMessageBytes);
+
     let mut requestsSentToPeers: u16 = 0;
     let mut requestsSentToServer: u16 = 0;
 
     let mut startTime: Arc<Mutex<Instant>> = Arc::new(Mutex::new(Instant::now()));
     let thread_startTime = Arc::clone(&startTime);
-
     /* endregion */
 
     /* region Handshake */
     {
         let mut message = vec![0u8; protocol::HeaderSize];
-        protocol::CreateMessage(&mut message, protocol::MessageType::HANDSHAKE, 0, 1, 0, &mut vec![]);
+        protocol::CreateMessage(&mut message, protocol::MessageType::HANDSHAKE, 0, 1, 0, &vec![]);
         socket.set_read_timeout(Some(Duration::from_millis(protocol::Timeout as u64))).unwrap();
         match socket.send_to(&*message, serverAddr) {
             _ => {}
         }
+        signalingOverheadBytes.fetch_add(message.len() as u64, Ordering::SeqCst);
         println!("Sent Handshake!");
 
         loop {
             let mut buffer = [0; protocol::PacketSize as usize];
             match socket.recv_from(&mut buffer) {
                 Ok((size, sender)) => {
-                    if (buffer[0] != protocol::ProtocolID || buffer[1] != protocol::ProtocolVersion) { continue; }
-                    if buffer[2] == protocol::MessageType::HANDSHAKE_RESPONSE as u8 {
-                        if size > 0 {
+                    if size > 0 {
+                        if (buffer[0] != protocol::ProtocolID || buffer[1] != protocol::ProtocolVersion) { continue; }
+
+                        let payloadSize = ((buffer[5] as u16) << 8) | buffer[6] as u16;
+                        signalingOverheadBytes.fetch_add((protocol::HeaderSize + payloadSize as usize) as u64, Ordering::SeqCst);
+
+                        if buffer[2] == protocol::MessageType::HANDSHAKE_RESPONSE as u8 {
                             println!("Received Handshake Response from {}", sender);
-                            peerId = buffer[16];
+                            peerId = buffer[protocol::HeaderSize];
                             println!("Peer ID: {}", peerId);
                             break;
                         }
@@ -92,6 +116,7 @@ fn main() {
                     match socket.send_to(&*message, serverAddr) {
                         _ => {}
                     }
+                    signalingOverheadBytes.fetch_add(message.len() as u64, Ordering::SeqCst);
                     println!("Sent Handshake Again!");
                 }
                 Err(_) => { println!("Error"); }
@@ -99,48 +124,6 @@ fn main() {
         }
     }
     /* endregion */
-
-    /*
-    /* region AwaitStart */
-    loop {
-        let buffer = &mut [0; protocol::PacketSize as usize];
-        match socket.recv_from(buffer) {
-            Ok((size, sender)) => {
-                if size > 0 {
-                    if(buffer[0] != protocol::ProtocolID || buffer[1] != protocol::ProtocolVersion) {continue;}
-                    if buffer[2] == protocol::MessageType::START_SIGNAL as u8 {
-                        startTime = Instant::now();
-                        println!("Received Start Signal from {}", sender);
-                        let payloadLength = ((buffer[5] as u16) << 8) | buffer[6] as u16;
-                        let mut guard_peers = peers.lock().unwrap();
-                        for i in 0..payloadLength as usize / 7 {
-                            let id = buffer[16 + i*7];
-                            if id == peerId {
-                                continue;
-                            }
-                            let addr = SocketAddr::new(
-                                IpAddr::V4(Ipv4Addr::new(buffer[16+i*7+1], buffer[16+i*7+2], buffer[16+i*7+3], buffer[16+i*7+4])),
-                                ((buffer[16+i*7+5] as u16) << 8) | buffer[16+i*7+6] as u16
-                            );
-                            guard_peers.push(Reverse(Peer {
-                                rtt: u16::MAX,
-                                id,
-                                addr,
-                                chunkBitMap: [0; protocol::NumberOfChunks as usize/8],
-                                lastSentHeartbeat: Instant::now()
-                            }));
-                        }
-                        break;
-                    }
-                }
-            }
-            Err(_) => {
-                println!("Error, No Start Signal Received!");
-            }
-        }
-    }
-    /* endregion */
-    */
 
     /* region Listener */
     let capturedPeerId = peerId;
@@ -158,6 +141,9 @@ fn main() {
 
                         /* region PEER_HEARTBEAT */
                         if buffer[2] == protocol::MessageType::PEER_HEARTBEAT as u8 {
+                            let payloadSize = ((buffer[5] as u16) << 8) | buffer[6] as u16;
+                            thread_signalingOverheadBytes.fetch_add((protocol::HeaderSize + payloadSize as usize) as u64, Ordering::SeqCst);
+
                             let peer_id = buffer[4];
                             println!("Received Heartbeat Message from peer {}!", peer_id);
 
@@ -165,21 +151,14 @@ fn main() {
                                 let mut guard_peers = thread_peers.lock().unwrap();
                                 if !guard_peers.iter().any(|Reverse(p)| p.id == peer_id) {
                                     guard_peers.push(Reverse(Peer {
-                                        rtt: u16::MAX,
+                                        rtt: u32::MAX,
                                         id: peer_id,
                                         addr: sender,
                                         chunkBitMap: [0; protocol::NumberOfChunks as usize / 8],
-                                        lastSentHeartbeat: Instant::now()
+                                        lastSentHeartbeat: Instant::now() - Duration::from_millis(protocol::Timeout as u64),
+                                        consecutiveTimeouts: 0
                                     }));
                                     println!("Added peer {} to peers list!", peer_id);
-
-                                    let mut message = vec![0u8; protocol::HeaderSize];
-                                    protocol::CreateMessage(&mut message, protocol::MessageType::PEER_HEARTBEAT, 0, capturedPeerId, 0, &mut vec![]);
-
-                                    match thread_socket.send_to(&*message, sender) {
-                                        _ => {}
-                                    }
-                                    println!("Sent Heartbeat to peer {}!", peer_id);
                                 }
                             }
 
@@ -190,11 +169,12 @@ fn main() {
                             let guard_chunkBitMap = thread_chunkBitMap.lock().unwrap();
                             data[0..protocol::NumberOfChunks as usize/8].copy_from_slice(guard_chunkBitMap[0..protocol::NumberOfChunks as usize/8].as_ref());
 
-                            protocol::CreateMessage(&mut message, protocol::MessageType::PEER_HEARTBEAT_RESPONSE, 0, capturedPeerId, payloadSize, &mut data);
+                            protocol::CreateMessage(&mut message, protocol::MessageType::PEER_HEARTBEAT_RESPONSE, 0, capturedPeerId, payloadSize, &data);
 
                             match thread_socket.send_to(&*message, sender) {
                                 _ => {}
                             }
+                            thread_signalingOverheadBytes.fetch_add(message.len() as u64, Ordering::SeqCst);
                             println!("Sent Heartbeat_Response to peer {}!", peer_id);
                             continue;
                         }
@@ -202,14 +182,18 @@ fn main() {
 
                         /* region PEER_HEARTBEAT_RESPONSE */
                         if buffer[2] == protocol::MessageType::PEER_HEARTBEAT_RESPONSE as u8 {
+                            let payloadSize = ((buffer[5] as u16) << 8) | buffer[6] as u16;
+                            thread_signalingOverheadBytes.fetch_add((protocol::HeaderSize + payloadSize as usize) as u64, Ordering::SeqCst);
+
                             let peer_id = buffer[4];
                             let mut guard_peers = thread_peers.lock().unwrap();
                             let mut peer_vec = std::mem::take(&mut *guard_peers).into_vec();
                             if let Some(Reverse(peer)) = peer_vec.iter_mut().find(|Reverse(p)| p.id == peer_id) {
-                                peer.rtt = peer.lastSentHeartbeat.elapsed().as_millis() as u16;
+                                peer.consecutiveTimeouts = 0;
+                                peer.rtt = peer.lastSentHeartbeat.elapsed().as_micros() as u32;
                                 let payloadSize = ((buffer[5] as u16) << 8) | buffer[6] as u16;
-                                peer.chunkBitMap[0..payloadSize as usize].copy_from_slice(buffer[16..16+payloadSize as usize].as_ref());
-                                println!("Received Heartbeat_Response from peer {}, RTT = {} ms!", peer_id, peer.rtt);
+                                peer.chunkBitMap[0..payloadSize as usize].copy_from_slice(buffer[protocol::HeaderSize..protocol::HeaderSize+payloadSize as usize].as_ref());
+                                println!("Received Heartbeat_Response from peer {}, RTT = {:.5} ms!", peer_id, peer.rtt as f64 / 1000.0);
                             }
                             *guard_peers = BinaryHeap::from(peer_vec);
                             continue;
@@ -218,14 +202,18 @@ fn main() {
 
                         /* region CHUNK_REQUEST */
                         if buffer[2] == protocol::MessageType::CHUNK_REQUEST as u8 {
+                            let payloadSize = ((buffer[5] as u16) << 8) | buffer[6] as u16;
+                            thread_signalingOverheadBytes.fetch_add((protocol::HeaderSize + payloadSize as usize) as u64, Ordering::SeqCst);
+
                             let chunkNumber = buffer[3];
 
                             let mut message = vec![0u8; protocol::HeaderSize + protocol::ChunkSize];
-                            protocol::CreateMessage(&mut message, protocol::MessageType::CHUNK_RESPONSE, chunkNumber, capturedPeerId, protocol::ChunkSize as u16, &mut Vec::from(&thread_data.lock().unwrap()[chunkNumber as usize]));
+                            protocol::CreateMessage(&mut message, protocol::MessageType::CHUNK_RESPONSE, chunkNumber, capturedPeerId, protocol::ChunkSize as u16, &Vec::from(&thread_data.lock().unwrap()[chunkNumber as usize]));
 
                             match thread_socket.send_to(&*message, sender) {
                                 _ => {}
                             }
+                            thread_chunkDataMessageBytes.fetch_add(message.len() as u64, Ordering::SeqCst);
                             //println!("Sent Chunk {} to peer {}!", chunkNumber, buffer[4]);
                             thread_chunksUploaded.fetch_add(1, Ordering::SeqCst);
                             continue;
@@ -234,39 +222,69 @@ fn main() {
 
                         /* region CHUNK_RESPONSE */
                         if buffer[2] == protocol::MessageType::CHUNK_RESPONSE as u8 {
-                            let chunkNumber: u8 = buffer[3];
-                            let mut guard_chunkBitMap = thread_chunkBitMap.lock().unwrap();
-                            if(HaveChunk(&*guard_chunkBitMap, chunkNumber)) {
-                                //println!("Ignored duplicate chunk {} from peer {}", chunkNumber, buffer[4]);
-                                if(buffer[4] == 0 && chunkNumber == thread_chunkRequestedFromServer.load(Ordering::SeqCst)) {
-                                    thread_requestingFromServer.store(false, Ordering::SeqCst);
-                                }
-                                thread_duplicatesReceived.fetch_add(1, Ordering::SeqCst);
-                                continue;
-                            }
-
-                            //println!("Received Chunk {} from peer {}", chunkNumber , buffer[4]);
-
-                            let mut guard_data = thread_data.lock().unwrap();
                             let payloadSize = ((buffer[5] as u16) << 8) | buffer[6] as u16;
-                            guard_data[chunkNumber as usize][0..payloadSize as usize].copy_from_slice(buffer[16..16+payloadSize as usize].as_ref());
+                            thread_chunkDataMessageBytes.fetch_add((protocol::HeaderSize + payloadSize as usize) as u64, Ordering::SeqCst);
 
-                            guard_chunkBitMap[(chunkNumber/8) as usize] |= (1 << (chunkNumber%8));
+                            let responseTime = Instant::now();
+                            let chunkNumber: u8 = buffer[3];
+                            let peerID = buffer[4];
+                            let (expectedID, requestTime) = thread_timeSinceLastRequest.lock().unwrap()[chunkNumber as usize];
 
+                            let guard_chunkBitMap_snapshot =
                             {
-                                let mut guard_pool_vec = thread_pool_vec.lock().unwrap();
-                                if let Some(index) = guard_pool_vec.iter().position(|&x| x == chunkNumber) {
-                                    guard_pool_vec.remove(index);
+                                let mut guard_chunkBitMap = thread_chunkBitMap.lock().unwrap();
+                                if (HaveChunk(&*guard_chunkBitMap, chunkNumber)) {
+                                    //println!("Ignored duplicate chunk {} from peer {}", chunkNumber, buffer[4]);
+                                    if (buffer[4] == 0 && chunkNumber == thread_chunkRequestedFromServer.load(Ordering::SeqCst)) {
+                                        thread_requestingFromServer.store(false, Ordering::SeqCst);
+                                    }
+                                    thread_duplicatesReceived.fetch_add(1, Ordering::SeqCst);
+                                    continue;
                                 }
-                            }
 
-                            if(buffer[4] == 0) {
-                                thread_requestingFromServer.store(false, Ordering::SeqCst);
-                                thread_chunksFromServer.fetch_add(1, Ordering::SeqCst);
-                            }
+                                //println!("Received Chunk {} from peer {}", chunkNumber , buffer[4]);
 
-                            let mut guard_peers = thread_peers.lock().unwrap();
-                            AdvertiseChunks(&*guard_chunkBitMap, &*guard_peers, capturedPeerId, &thread_socket);
+                                let mut guard_data = thread_data.lock().unwrap();
+                                let payloadSize = ((buffer[5] as u16) << 8) | buffer[6] as u16;
+                                guard_data[chunkNumber as usize][0..payloadSize as usize].copy_from_slice(buffer[protocol::HeaderSize..protocol::HeaderSize + payloadSize as usize].as_ref());
+
+                                guard_chunkBitMap[(chunkNumber / 8) as usize] |= (1 << (chunkNumber % 8));
+
+                                {
+                                    let mut guard_pool_vec = thread_pool_vec.lock().unwrap();
+                                    if let Some(index) = guard_pool_vec.iter().position(|&x| x == chunkNumber) {
+                                        guard_pool_vec.remove(index);
+                                    }
+                                }
+
+                                if (buffer[4] == 0) {
+                                    thread_requestingFromServer.store(false, Ordering::SeqCst);
+                                    thread_chunksFromServer.fetch_add(1, Ordering::SeqCst);
+                                }
+                                else {
+                                    thread_chunksFromPeers.fetch_add(1, Ordering::SeqCst);
+                                }
+
+                                *guard_chunkBitMap
+                            };
+
+                            let guard_peers_snapshot = {
+                                let mut guard_peers = thread_peers.lock().unwrap();
+
+                                // Update RTT
+                                let mut peer_vec = std::mem::take(&mut *guard_peers).into_vec();
+                                if let Some(Reverse(peer)) = peer_vec.iter_mut().find(|Reverse(p)| p.id == peerID) {
+                                    peer.rtt = ((1.0 - protocol::alpha) * peer.rtt as f64 + protocol::alpha * Duration::from(responseTime - requestTime).as_micros() as f64) as u32;
+                                    //println!("Updated RTT of peer {}, new RTT = {:.5} ms!", peerID, peer.rtt as f64 / 1000.0);
+                                }
+                                *guard_peers = BinaryHeap::from(peer_vec);
+
+                                guard_peers.clone()
+                            };
+
+                            AdvertiseChunks(&guard_chunkBitMap_snapshot, &guard_peers_snapshot, capturedPeerId, &thread_socket, &thread_signalingOverheadBytes);
+
+                            if(peerID != expectedID) {continue;}
 
                             continue;
                         }
@@ -274,12 +292,15 @@ fn main() {
 
                         /* region CHUNK_BITMAP */
                         if buffer[2] == protocol::MessageType::CHUNK_BITMAP as u8 {
+                            let payloadSize = ((buffer[5] as u16) << 8) | buffer[6] as u16;
+                            thread_signalingOverheadBytes.fetch_add((protocol::HeaderSize + payloadSize as usize) as u64, Ordering::SeqCst);
+
                             let peer_id = buffer[4];
                             let mut guard_peers = thread_peers.lock().unwrap();
                             let mut peer_vec = std::mem::take(&mut *guard_peers).into_vec();
                             if let Some(Reverse(peer)) = peer_vec.iter_mut().find(|Reverse(p)| p.id == peer_id) {
                                 let payloadSize = ((buffer[5] as u16) << 8) | buffer[6] as u16;
-                                peer.chunkBitMap[0..payloadSize as usize].copy_from_slice(buffer[16..16+payloadSize as usize].as_ref());
+                                peer.chunkBitMap[0..payloadSize as usize].copy_from_slice(buffer[protocol::HeaderSize..protocol::HeaderSize+payloadSize as usize].as_ref());
                                 //println!("Received ChunkBitMap from peer {}!", peer_id);
                             }
                             *guard_peers = BinaryHeap::from(peer_vec);
@@ -289,6 +310,9 @@ fn main() {
 
                         /* region START_SIGNAL */
                         if buffer[2] == protocol::MessageType::START_SIGNAL as u8 {
+                            let payloadSize = ((buffer[5] as u16) << 8) | buffer[6] as u16;
+                            thread_signalingOverheadBytes.fetch_add((protocol::HeaderSize + payloadSize as usize) as u64, Ordering::SeqCst);
+
                             if(!thread_startSignalReceived.load(Ordering::SeqCst)) {
                                 thread_startSignalReceived.store(true, Ordering::SeqCst);
                                 let mut guard_startTime = thread_startTime.lock().unwrap();
@@ -297,32 +321,44 @@ fn main() {
                                 let payloadLength = ((buffer[5] as u16) << 8) | buffer[6] as u16;
                                 let mut guard_peers = thread_peers.lock().unwrap();
                                 for i in 0..payloadLength as usize / 7 {
-                                    let id = buffer[16 + i*7];
+                                    let id = buffer[protocol::HeaderSize + i*7];
                                     if id == peerId {
                                         continue;
                                     }
                                     let addr = SocketAddr::new(
-                                        IpAddr::V4(Ipv4Addr::new(buffer[16+i*7+1], buffer[16+i*7+2], buffer[16+i*7+3], buffer[16+i*7+4])),
-                                        ((buffer[16+i*7+5] as u16) << 8) | buffer[16+i*7+6] as u16
+                                        IpAddr::V4(Ipv4Addr::new(buffer[protocol::HeaderSize+i*7+1], buffer[protocol::HeaderSize+i*7+2], buffer[protocol::HeaderSize+i*7+3], buffer[protocol::HeaderSize+i*7+4])),
+                                        ((buffer[protocol::HeaderSize+i*7+5] as u16) << 8) | buffer[protocol::HeaderSize+i*7+6] as u16
                                     );
                                     guard_peers.push(Reverse(Peer {
-                                        rtt: u16::MAX,
+                                        rtt: u32::MAX,
                                         id,
                                         addr,
                                         chunkBitMap: [0; protocol::NumberOfChunks as usize/8],
-                                        lastSentHeartbeat: Instant::now()
+                                        lastSentHeartbeat: Instant::now() - Duration::from_millis(protocol::Timeout as u64),
+                                        consecutiveTimeouts: 0
                                     }));
                                 }
                             }
 
                             let mut message = vec![0u8; protocol::HeaderSize];
-                            protocol::CreateMessage(&mut message, protocol::MessageType::START_SIGNAL_RESPONSE, 0, capturedPeerId, 0, &mut vec![]);
+                            protocol::CreateMessage(&mut message, protocol::MessageType::START_SIGNAL_RESPONSE, 0, capturedPeerId, 0, &vec![]);
 
                             match thread_socket.send_to(&*message, sender) {
                                 _ => {}
                             }
+                            thread_signalingOverheadBytes.fetch_add(message.len() as u64, Ordering::SeqCst);
                             println!("Sent Start Signal Acknowledgement!");
 
+                            continue;
+                        }
+                        /* endregion */
+
+                        /* region FRIS_RESPONSE */
+                        if buffer[2] == protocol::MessageType::FRIS_RESPONSE as u8 {
+                            if(buffer[4] == 0) {
+                                thread_done.store(true, Ordering::SeqCst);
+                                println!("Received Finished Response from server!");
+                            }
                             continue;
                         }
                         /* endregion */
@@ -337,22 +373,44 @@ fn main() {
 
     while(!startSignalReceived.load(Ordering::SeqCst)) {thread::sleep(Duration::from_millis(5));}
 
-    /* region Initial Heartbeats */
-    {
-        let mut message = vec![0u8; protocol::HeaderSize];
-        protocol::CreateMessage(&mut message, protocol::MessageType::PEER_HEARTBEAT, 0, peerId, 0, &mut vec![]);
-        let mut peersSnapshot: Vec<Peer> = {
-            let guard_peers = peers.lock().unwrap();
-            guard_peers.iter().map(|Reverse(p)| *p).collect()
-        };
-        for peer in peersSnapshot.iter_mut() {
-            peer.lastSentHeartbeat = Instant::now();
-            match socket.send_to(&*message, peer.addr) {
-                _ => {}
+    /* region Sending/Resending Heartbeats */
+    let listener = thread::spawn(move || {
+        loop {
+            {
+                let mut message = vec![0u8; protocol::HeaderSize];
+                protocol::CreateMessage(&mut message, protocol::MessageType::PEER_HEARTBEAT, 0, peerId, 0, &vec![]);
+
+                let mut guard_peers = heartbeatThread_peers.lock().unwrap();
+                let mut peer_vec = std::mem::take(&mut *guard_peers).into_vec();
+                let mut i = 0;
+                let mut n = peer_vec.len();
+                while (i < n) {
+                    let Reverse(mut peer) = peer_vec[i];
+                    if (peer.rtt != u32::MAX || peer.lastSentHeartbeat.elapsed().as_millis() < protocol::Timeout as u128) {
+                        i += 1;
+                        continue;
+                    }
+                    if (peer.consecutiveTimeouts == protocol::consecutiveTimeoutsLimit) {
+                        peer_vec.remove(i);
+                        n -= 1;
+                        println!("Peer {} has reached maximum consecutive timeouts and has been dropped!", peer.id);
+                        continue;
+                    }
+                    peer.lastSentHeartbeat = Instant::now();
+                    peer.consecutiveTimeouts += 1;
+                    peer_vec[i] = Reverse(peer);
+                    match heartbeatThread_socket.send_to(&*message, peer.addr) {
+                        _ => {}
+                    }
+                    heartbeatThread_signalingOverheadBytes.fetch_add(message.len() as u64, Ordering::SeqCst);
+                    println!("Sent Heartbeat to peer {}!", peer.id);
+                    i += 1;
+                }
+                *guard_peers = BinaryHeap::from(peer_vec);
             }
-            println!("Sent Heartbeat to peer {}!", peer.id);
+            thread::sleep(Duration::from_millis(5));
         }
-    }
+    });
     /* endregion */
 
     {
@@ -370,13 +428,17 @@ fn main() {
             let guard = chunkBitMap.lock().unwrap();
             *guard
         };
-        let rarestChunk: (bool, Option<(u8, u8, Peer)>) = GetRarestChunk(&chunkBitMapSnapshot, &peersSnapshot, timeSinceLastRequest);
+        let timeSinceLastRequestSnapshot = {
+            let guard = timeSinceLastRequest.lock().unwrap();
+            *guard
+        };
+        let rarestChunk: (bool, Option<(u8, u8, Peer)>) = GetRarestChunk(&chunkBitMapSnapshot, &peersSnapshot, &timeSinceLastRequestSnapshot);
 
         /* region Finished */
         if rarestChunk.0 == true {
-            //TODO: Finished getting all chunks, will probably send some signal to the server here?
+            /* region Printing Metrics */
             let guard_startTime = startTime.lock().unwrap();
-            let timeTaken = guard_startTime.elapsed().as_millis();
+            let timeTaken = guard_startTime.elapsed().as_millis() as u64;
 
             println!("Data (64x64 grid):");
             let guard_data = data.lock().unwrap();
@@ -388,8 +450,35 @@ fn main() {
             }
             println!();
 
-            println!("Finished Getting all chunks!\nStats:\nRequests Sent to server: {}\nRequests Sent to peers: {}\nChunks Uploaded: {}\n\nDuplicates Received: {}\nChunks received from Server: {}\nTime Spent: {} ms\n",
-                     requestsSentToServer, requestsSentToPeers, chunksUploaded.load(Ordering::SeqCst), duplicatesReceived.load(Ordering::SeqCst), chunksFromServer.load(Ordering::SeqCst), timeTaken);
+            println!("Finished Getting all chunks!\n\nStats:\nRequests Sent to server: {}\nRequests Sent to peers: {}\nChunks Uploaded: {}\nDuplicates Received: {}\n\
+            Chunks received from Server: {}\nChunks received from Peers: {}\nSignaling Overhead: {} bytes\nChunk Data Messages: {} bytes\nTime Spent: {} ms\n",
+                     requestsSentToServer, requestsSentToPeers, chunksUploaded.load(Ordering::SeqCst), duplicatesReceived.load(Ordering::SeqCst),
+                     chunksFromServer.load(Ordering::SeqCst), chunksFromPeers.load(Ordering::SeqCst), signalingOverheadBytes.load(Ordering::SeqCst), chunkDataMessageBytes.load(Ordering::SeqCst), timeTaken);
+            /* endregion */
+
+            /* region Sending FRIS */
+            let payloadSize = 36u16; // 2 + 2 + 2 + 2 + 2 + 2 + 8 + 8 + 8
+            let mut message = vec![0u8; protocol::HeaderSize + payloadSize as usize];
+            let mut payload = vec![0u8; payloadSize as usize];
+            payload[0..2].copy_from_slice(requestsSentToServer.to_be_bytes().as_ref());
+            payload[2..4].copy_from_slice(requestsSentToPeers.to_be_bytes().as_ref());
+            payload[4..6].copy_from_slice(chunksUploaded.load(Ordering::SeqCst).to_be_bytes().as_ref());
+            payload[6..8].copy_from_slice(duplicatesReceived.load(Ordering::SeqCst).to_be_bytes().as_ref());
+            payload[8..10].copy_from_slice(chunksFromServer.load(Ordering::SeqCst).to_be_bytes().as_ref());
+            payload[10..12].copy_from_slice(chunksFromPeers.load(Ordering::SeqCst).to_be_bytes().as_ref());
+            payload[12..20].copy_from_slice(signalingOverheadBytes.load(Ordering::SeqCst).to_be_bytes().as_ref());
+            payload[20..28].copy_from_slice(chunkDataMessageBytes.load(Ordering::SeqCst).to_be_bytes().as_ref());
+            payload[28..36].copy_from_slice(timeTaken.to_be_bytes().as_ref());
+            protocol::CreateMessage(&mut message, protocol::MessageType::FRIS, 0, peerId, payloadSize, &payload);
+
+            while(!done.load(Ordering::SeqCst)) {
+                match socket.send_to(&*message, serverAddr) {
+                    _ => {}
+                }
+                println!("Sent Finished Signal!");
+                thread::sleep(Duration::from_millis(protocol::Timeout as u64));
+            }
+            /* endregion */
 
             break;
         }
@@ -398,7 +487,7 @@ fn main() {
         /* region Request From Server */
         if rarestChunk.1.is_none() {
             if(requestingFromServer.load(Ordering::SeqCst)) {
-                if(timeSinceLastRequest[chunkRequestedFromServer.load(Ordering::SeqCst) as usize].elapsed().as_millis() > protocol::Timeout as u128) {
+                if(timeSinceLastRequestSnapshot[chunkRequestedFromServer.load(Ordering::SeqCst) as usize].1.elapsed().as_millis() > protocol::Timeout as u128) {
                     requestingFromServer.store(false, Ordering::SeqCst);
                     continue;
                 }
@@ -412,16 +501,17 @@ fn main() {
                 chunkNumber = *guard_pool_vec.last().unwrap();
             }
 
-            if timeSinceLastRequest[chunkNumber as usize].elapsed().as_millis() < protocol::Timeout as u128 {
+            if timeSinceLastRequestSnapshot[chunkNumber as usize].1.elapsed().as_millis() < protocol::Timeout as u128 {
                 continue;
             }
 
             let mut message = vec![0u8; protocol::HeaderSize];
-            protocol::CreateMessage(&mut message, protocol::MessageType::CHUNK_REQUEST, chunkNumber, peerId, 0, &mut vec![]);
+            protocol::CreateMessage(&mut message, protocol::MessageType::CHUNK_REQUEST, chunkNumber, peerId, 0, &vec![]);
 
             match socket.send_to(&*message, SERVER_ADDR) {
                 Ok(_) => {
-                    timeSinceLastRequest[chunkNumber as usize] = Instant::now();
+                    signalingOverheadBytes.fetch_add(message.len() as u64, Ordering::SeqCst);
+                    timeSinceLastRequest.lock().unwrap()[chunkNumber as usize] = (0, Instant::now());
                     requestingFromServer.store(true, Ordering::SeqCst);
                     chunkRequestedFromServer.store(chunkNumber, Ordering::SeqCst);
                     requestsSentToServer += 1;
@@ -435,13 +525,24 @@ fn main() {
         /* region Request From other peers */
         let chunk = rarestChunk.1.unwrap();
         let mut message = vec![0u8; protocol::HeaderSize];
-        protocol::CreateMessage(&mut message, protocol::MessageType::CHUNK_REQUEST, chunk.1, peerId, 0, &mut vec![]);
+        protocol::CreateMessage(&mut message, protocol::MessageType::CHUNK_REQUEST, chunk.1, peerId, 0, &vec![]);
+
+        if(timeSinceLastRequestSnapshot[chunk.1 as usize].0 != 0) {
+            let mut guard_peers = peers.lock().unwrap();
+            let mut peer_vec = std::mem::take(&mut *guard_peers).into_vec();
+            if let Some(Reverse(peer)) = peer_vec.iter_mut().find(|Reverse(p)| p.id == timeSinceLastRequestSnapshot[chunk.1 as usize].0) {
+                peer.rtt = u32::MAX;
+                peer.lastSentHeartbeat -= Duration::from_millis(protocol::Timeout as u64);
+            }
+            *guard_peers = BinaryHeap::from(peer_vec);
+        }
 
         match socket.send_to(&*message, chunk.2.addr) {
             Ok(_) => {
                 //println!("Requested Chunk {} from peer {}", chunk.1, chunk.2.id);
+                signalingOverheadBytes.fetch_add(message.len() as u64, Ordering::SeqCst);
                 requestsSentToPeers += 1;
-                timeSinceLastRequest[chunk.1 as usize] = Instant::now();
+                timeSinceLastRequest.lock().unwrap()[chunk.1 as usize] = (chunk.2.id, Instant::now());
             }
             Err(_) => {}
         }
@@ -453,13 +554,13 @@ fn main() {
 }
 
 /* region Helper Functions */
-fn GetRarestChunk(chunkBitMap: &[u8; protocol::NumberOfChunks as usize/8], peers: &Vec<Peer>, timeSinceLastRequest: &mut [Instant; protocol::NumberOfChunks as usize]) -> (bool, Option<(u8, u8, Peer)>) {
+fn GetRarestChunk(chunkBitMap: &[u8; protocol::NumberOfChunks as usize/8], peers: &Vec<Peer>, timeSinceLastRequest: &[(u8, Instant); protocol::NumberOfChunks as usize]) -> (bool, Option<(u8, u8, Peer)>) {
     let mut rarestChunk: Option<(u8, u8, Peer)> = None;
     let mut done: bool = true;
     for chunkNumber in 0..=(protocol::NumberOfChunks-1) as u8 {
         if(!HaveChunk(chunkBitMap, chunkNumber)) {
             done = false;
-            if(timeSinceLastRequest[chunkNumber as usize].elapsed().as_millis() < protocol::Timeout as u128) {continue;}
+            if(timeSinceLastRequest[chunkNumber as usize].1.elapsed().as_millis() < protocol::Timeout as u128) {continue;}
             let mut availability: u8 = 0;
             let mut bestPeer: Option<Peer> = None;
             for peer in peers {
@@ -481,19 +582,20 @@ fn GetRarestChunk(chunkBitMap: &[u8; protocol::NumberOfChunks as usize/8], peers
 
 fn HaveChunk(chunkBitMap: &[u8; protocol::NumberOfChunks as usize/8], chunkNumber: u8) -> bool {(chunkBitMap[chunkNumber as usize / 8] & (1u8 << (chunkNumber % 8))) != 0}
 
-fn AdvertiseChunks(chunkBitMap: &[u8; protocol::NumberOfChunks as usize/8], peers: &BinaryHeap<Reverse<Peer>>, peerId: u8, socket: &Arc<UdpSocket>) {
+fn AdvertiseChunks(chunkBitMap: &[u8; protocol::NumberOfChunks as usize/8], peers: &BinaryHeap<Reverse<Peer>>, peerId: u8, socket: &Arc<UdpSocket>, signalingOverheadBytes: &Arc<AtomicU64>) {
     let payloadSize = protocol::NumberOfChunks / 8;
     let mut message = vec![0u8; protocol::HeaderSize + payloadSize as usize];
 
     let mut data = vec![0u8; payloadSize as usize];
     data[0..protocol::NumberOfChunks as usize/8].copy_from_slice(chunkBitMap[0..protocol::NumberOfChunks as usize/8].as_ref());
 
-    protocol::CreateMessage(&mut message, protocol::MessageType::CHUNK_BITMAP, 0, peerId, payloadSize, &mut data);
+    protocol::CreateMessage(&mut message, protocol::MessageType::CHUNK_BITMAP, 0, peerId, payloadSize, &data);
 
     for Reverse(peer) in peers {
         match socket.send_to(&*message, peer.addr) {
             _ => {}
         }
+        signalingOverheadBytes.fetch_add(message.len() as u64, Ordering::SeqCst);
         //println!("Sent ChunkBitMap to peer {}!", peer.id);
     }
 }
