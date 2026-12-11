@@ -54,6 +54,7 @@ fn main() {
 
     let done = Arc::new(AtomicBool::new(false));
     let thread_done = Arc::clone(&done);
+    let heartbeatThread_done = Arc::clone(&done);
     /* endregion */
 
     /* region Metrics */
@@ -117,7 +118,7 @@ fn main() {
                         _ => {}
                     }
                     signalingOverheadBytes.fetch_add(message.len() as u64, Ordering::SeqCst);
-                    println!("Sent Handshake Again!");
+                    //println!("Sent Handshake Again!");
                 }
                 Err(_) => { println!("Error"); }
             }
@@ -145,7 +146,7 @@ fn main() {
                             thread_signalingOverheadBytes.fetch_add((protocol::HeaderSize + payloadSize as usize) as u64, Ordering::SeqCst);
 
                             let peer_id = buffer[4];
-                            println!("Received Heartbeat Message from peer {}!", peer_id);
+                            //println!("Received Heartbeat Message from peer {}!", peer_id);
 
                             {
                                 let mut guard_peers = thread_peers.lock().unwrap();
@@ -175,7 +176,7 @@ fn main() {
                                 _ => {}
                             }
                             thread_signalingOverheadBytes.fetch_add(message.len() as u64, Ordering::SeqCst);
-                            println!("Sent Heartbeat_Response to peer {}!", peer_id);
+                            //println!("Sent Heartbeat_Response to peer {}!", peer_id);
                             continue;
                         }
                         /* endregion */
@@ -206,6 +207,7 @@ fn main() {
                             thread_signalingOverheadBytes.fetch_add((protocol::HeaderSize + payloadSize as usize) as u64, Ordering::SeqCst);
 
                             let chunkNumber = buffer[3];
+                            let peerID = buffer[4];
 
                             let mut message = vec![0u8; protocol::HeaderSize + protocol::ChunkSize];
                             protocol::CreateMessage(&mut message, protocol::MessageType::CHUNK_RESPONSE, chunkNumber, capturedPeerId, protocol::ChunkSize as u16, &Vec::from(&thread_data.lock().unwrap()[chunkNumber as usize]));
@@ -216,6 +218,14 @@ fn main() {
                             thread_chunkDataMessageBytes.fetch_add(message.len() as u64, Ordering::SeqCst);
                             //println!("Sent Chunk {} to peer {}!", chunkNumber, buffer[4]);
                             thread_chunksUploaded.fetch_add(1, Ordering::SeqCst);
+
+                            let mut guard_peers = thread_peers.lock().unwrap();
+                            let mut peer_vec = std::mem::take(&mut *guard_peers).into_vec();
+                            if let Some(Reverse(peer)) = peer_vec.iter_mut().find(|Reverse(p)| p.id == peerID) {
+                                peer.consecutiveTimeouts = 0;
+                            }
+                            *guard_peers = BinaryHeap::from(peer_vec);
+
                             continue;
                         }
                         /* endregion */
@@ -268,6 +278,14 @@ fn main() {
                                 *guard_chunkBitMap
                             };
 
+                            let total_chunks = thread_chunksFromServer.load(Ordering::SeqCst) + thread_chunksFromPeers.load(Ordering::SeqCst);
+                            if total_chunks == (protocol::NumberOfChunks / 2) {
+                                println!("REACHED_50_PERCENT (pid={})", std::process::id());
+                                if std::env::var_os("KILL_AT_HALF").is_some() {
+                                    std::process::exit(1);
+                                }
+                            }
+
                             let guard_peers_snapshot = {
                                 let mut guard_peers = thread_peers.lock().unwrap();
 
@@ -275,6 +293,7 @@ fn main() {
                                 let mut peer_vec = std::mem::take(&mut *guard_peers).into_vec();
                                 if let Some(Reverse(peer)) = peer_vec.iter_mut().find(|Reverse(p)| p.id == peerID) {
                                     peer.rtt = ((1.0 - protocol::alpha) * peer.rtt as f64 + protocol::alpha * Duration::from(responseTime - requestTime).as_micros() as f64) as u32;
+                                    peer.consecutiveTimeouts = 0;
                                     //println!("Updated RTT of peer {}, new RTT = {:.5} ms!", peerID, peer.rtt as f64 / 1000.0);
                                 }
                                 *guard_peers = BinaryHeap::from(peer_vec);
@@ -301,6 +320,7 @@ fn main() {
                             if let Some(Reverse(peer)) = peer_vec.iter_mut().find(|Reverse(p)| p.id == peer_id) {
                                 let payloadSize = ((buffer[5] as u16) << 8) | buffer[6] as u16;
                                 peer.chunkBitMap[0..payloadSize as usize].copy_from_slice(buffer[protocol::HeaderSize..protocol::HeaderSize+payloadSize as usize].as_ref());
+                                peer.consecutiveTimeouts = 0;
                                 //println!("Received ChunkBitMap from peer {}!", peer_id);
                             }
                             *guard_peers = BinaryHeap::from(peer_vec);
@@ -347,7 +367,7 @@ fn main() {
                                 _ => {}
                             }
                             thread_signalingOverheadBytes.fetch_add(message.len() as u64, Ordering::SeqCst);
-                            println!("Sent Start Signal Acknowledgement!");
+                            //println!("Sent Start Signal Acknowledgement!");
 
                             continue;
                         }
@@ -357,7 +377,7 @@ fn main() {
                         if buffer[2] == protocol::MessageType::FRIS_RESPONSE as u8 {
                             if(buffer[4] == 0) {
                                 thread_done.store(true, Ordering::SeqCst);
-                                println!("Received Finished Response from server!");
+                                //println!("Received Finished Response from server!");
                             }
                             continue;
                         }
@@ -374,8 +394,9 @@ fn main() {
     while(!startSignalReceived.load(Ordering::SeqCst)) {thread::sleep(Duration::from_millis(5));}
 
     /* region Sending/Resending Heartbeats */
-    let listener = thread::spawn(move || {
+    let heartbeatThread = thread::spawn(move || {
         loop {
+            if(heartbeatThread_done.load(Ordering::SeqCst)) {break;}
             {
                 let mut message = vec![0u8; protocol::HeaderSize];
                 protocol::CreateMessage(&mut message, protocol::MessageType::PEER_HEARTBEAT, 0, peerId, 0, &vec![]);
@@ -403,12 +424,12 @@ fn main() {
                         _ => {}
                     }
                     heartbeatThread_signalingOverheadBytes.fetch_add(message.len() as u64, Ordering::SeqCst);
-                    println!("Sent Heartbeat to peer {}!", peer.id);
+                    //println!("Sent Heartbeat to peer {}!", peer.id);
                     i += 1;
                 }
                 *guard_peers = BinaryHeap::from(peer_vec);
             }
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(20));
         }
     });
     /* endregion */
@@ -440,14 +461,17 @@ fn main() {
             let guard_startTime = startTime.lock().unwrap();
             let timeTaken = guard_startTime.elapsed().as_millis() as u64;
 
-            println!("Data (64x64 grid):");
-            let guard_data = data.lock().unwrap();
-            for (i, chunk) in guard_data.iter().enumerate() {
-                if(i % 4 == 0) {println!();}
-                for byte in chunk {
-                    print!("{:3} ", byte);
+            {
+                println!("Data (64x64 grid):");
+                let guard_data = data.lock().unwrap();
+                for (i, chunk) in guard_data.iter().enumerate() {
+                    if (i % 4 == 0) { println!(); }
+                    for byte in chunk {
+                        print!("{:3} ", byte);
+                    }
                 }
             }
+
             println!();
 
             println!("Finished Getting all chunks!\n\nStats:\nRequests Sent to server: {}\nRequests Sent to peers: {}\nChunks Uploaded: {}\nDuplicates Received: {}\n\
@@ -457,7 +481,7 @@ fn main() {
             /* endregion */
 
             /* region Sending FRIS */
-            let payloadSize = 36u16; // 2 + 2 + 2 + 2 + 2 + 2 + 8 + 8 + 8
+            /*let payloadSize = 36u16; // 2 + 2 + 2 + 2 + 2 + 2 + 8 + 8 + 8
             let mut message = vec![0u8; protocol::HeaderSize + payloadSize as usize];
             let mut payload = vec![0u8; payloadSize as usize];
             payload[0..2].copy_from_slice(requestsSentToServer.to_be_bytes().as_ref());
@@ -469,13 +493,14 @@ fn main() {
             payload[12..20].copy_from_slice(signalingOverheadBytes.load(Ordering::SeqCst).to_be_bytes().as_ref());
             payload[20..28].copy_from_slice(chunkDataMessageBytes.load(Ordering::SeqCst).to_be_bytes().as_ref());
             payload[28..36].copy_from_slice(timeTaken.to_be_bytes().as_ref());
-            protocol::CreateMessage(&mut message, protocol::MessageType::FRIS, 0, peerId, payloadSize, &payload);
-
+            protocol::CreateMessage(&mut message, protocol::MessageType::FRIS, 0, peerId, payloadSize, &payload);*/
+            let mut message = vec![0u8; protocol::HeaderSize];
+            protocol::CreateMessage(&mut message, protocol::MessageType::FRIS, 0, peerId, 0, &vec![]);
             while(!done.load(Ordering::SeqCst)) {
                 match socket.send_to(&*message, serverAddr) {
                     _ => {}
                 }
-                println!("Sent Finished Signal!");
+                //println!("Sent Finished Signal!");
                 thread::sleep(Duration::from_millis(protocol::Timeout as u64));
             }
             /* endregion */
@@ -551,6 +576,7 @@ fn main() {
     /* endregion */
 
     listener.join().unwrap();
+    heartbeatThread.join().unwrap();
 }
 
 /* region Helper Functions */
