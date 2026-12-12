@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use ratelimit::Ratelimiter;
@@ -16,6 +16,40 @@ struct Peer {
     finished: bool,
     lastSentStartSignal: Instant
 }
+
+static SEQ_NUM: AtomicU8 = AtomicU8::new(0);
+
+/* region Helper Functions */
+fn nextSeqNum() -> u8 {
+    SEQ_NUM.fetch_add(1, Ordering::SeqCst)
+}
+
+fn generatePseudorandomChunks(chunks:& mut [[u8; protocol::ChunkSize]; protocol::NumberOfChunks as usize]){
+    for i in 0..protocol::NumberOfChunks {
+        let mut rng = ChaCha8Rng::seed_from_u64(233*i as u64);
+        rng.fill_bytes(&mut chunks[i as usize]);
+    }
+}
+
+fn socket_to_bytes(addr: SocketAddr) -> Option<[u8; 6]> {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let ip = v4.ip().octets();
+            let port = v4.port().to_be_bytes();
+            Some([ip[0], ip[1], ip[2], ip[3], port[0], port[1]])
+        }
+        SocketAddr::V6(_) => None,
+    }
+}
+
+fn AwaitRateLimit(rateLimiter: &Ratelimiter, messageSize: u64) {
+    while let Err(err) = rateLimiter.try_wait_n(messageSize) {
+        if let ratelimit::TryWaitError::Insufficient(negative_duration) = err {
+            thread::sleep(negative_duration);
+        }
+    }
+}
+/* endregion */
 
 fn main() {
 
@@ -47,6 +81,7 @@ fn main() {
     let thread_peers = Arc::clone(&peers);
 
     let mut currPeerID: u8 = 0;
+    let mut seqNum: u8 = 0;
 
     let listener = Arc::new(UdpSocket::bind("127.0.0.1:9000").unwrap());
     let thread_listener = Arc::clone(&listener);
@@ -72,7 +107,7 @@ fn main() {
                     data[i * 7 + 1..i * 7 + 7].copy_from_slice(guard_peers[i].addr[0..6].as_ref());
                 }
 
-                protocol::CreateMessage(&mut message, protocol::MessageType::START_SIGNAL, 0, 0, payloadSize, &data);
+                protocol::CreateMessage(&mut message, protocol::MessageType::START_SIGNAL, nextSeqNum(), 0, payloadSize, &data);
 
                 AwaitRateLimit(&thread_rateLimiter, message.len() as u64);
 
@@ -118,7 +153,7 @@ fn main() {
                 }
 
                 let mut message = vec![0u8; protocol::HeaderSize + 1];
-                protocol::CreateMessage(&mut message, protocol::MessageType::HANDSHAKE_RESPONSE, 0, 0, 1, &vec![peerID]);
+                protocol::CreateMessage(&mut message, protocol::MessageType::HANDSHAKE_RESPONSE, buffer[3], 0, 1, &vec![peerID]);
 
                 AwaitRateLimit(&rateLimiter, message.len() as u64);
 
@@ -131,10 +166,12 @@ fn main() {
 
             /* region CHUNK_REQUEST */
             if buffer[2] == protocol::MessageType::CHUNK_REQUEST as u8 {
-                let selectedChunk = buffer[3];
+                let selectedChunk = buffer[protocol::HeaderSize];
                 
-                let mut message = vec![0; protocol::HeaderSize + protocol::ChunkSize];
-                protocol::CreateMessage(&mut message, protocol::MessageType::CHUNK_RESPONSE, selectedChunk, 0, protocol::ChunkSize as u16, &Vec::from(chunks[selectedChunk as usize]));
+                let mut message = vec![0; protocol::HeaderSize + 1 + protocol::ChunkSize];
+                let mut data = chunks[selectedChunk as usize].to_vec();
+                data.insert(0, selectedChunk);
+                protocol::CreateMessage(&mut message, protocol::MessageType::CHUNK_RESPONSE, buffer[3], 0, 1 + protocol::ChunkSize as u16, &data);
 
                 AwaitRateLimit(&rateLimiter, message.len() as u64);
 
@@ -176,7 +213,7 @@ fn main() {
                                      u16::from_be_bytes(buffer[8..10].try_into().unwrap()), u16::from_be_bytes(buffer[10..12].try_into().unwrap()), u64::from_be_bytes(buffer[12..20].try_into().unwrap()), u64::from_be_bytes(buffer[20..28].try_into().unwrap()), u64::from_be_bytes(buffer[28..36].try_into().unwrap()));*/
                         }
                         let mut message = vec![0; protocol::HeaderSize];
-                        protocol::CreateMessage(&mut message, protocol::MessageType::FRIS_RESPONSE, 0, 0, 0, &vec![]);
+                        protocol::CreateMessage(&mut message, protocol::MessageType::FRIS_RESPONSE, buffer[3], 0, 0, &vec![]);
 
                         AwaitRateLimit(&rateLimiter, message.len() as u64);
 
@@ -192,31 +229,3 @@ fn main() {
         }
     }
 }
-
-/* region Helper Functions */
-fn generatePseudorandomChunks(chunks:& mut [[u8; protocol::ChunkSize]; protocol::NumberOfChunks as usize]){
-    for i in 0..protocol::NumberOfChunks {
-        let mut rng = ChaCha8Rng::seed_from_u64(233*i as u64);
-        rng.fill_bytes(&mut chunks[i as usize]);
-    }
-}
-
-fn socket_to_bytes(addr: SocketAddr) -> Option<[u8; 6]> {
-    match addr {
-        SocketAddr::V4(v4) => {
-            let ip = v4.ip().octets();
-            let port = v4.port().to_be_bytes();
-            Some([ip[0], ip[1], ip[2], ip[3], port[0], port[1]])
-        }
-        SocketAddr::V6(_) => None,
-    }
-}
-
-fn AwaitRateLimit(rateLimiter: &Ratelimiter, messageSize: u64) {
-    while let Err(err) = rateLimiter.try_wait_n(messageSize) {
-        if let ratelimit::TryWaitError::Insufficient(negative_duration) = err {
-            thread::sleep(negative_duration);
-        }
-    }
-}
-/* endregion */

@@ -30,7 +30,7 @@ pub const consecutiveTimeoutsLimit: u8 = 3;
 pub const alpha: f64 = 0.125;
 
 //TODO: Chunk number should probably be in payload not in header, too lazy to fix it rn tho (Idk what Sequence number would be used for though)
-pub fn CreateMessage(message: &mut Vec<u8>, message_type:MessageType, chunkNum:u8, peerID:u8, payloadLength:u16, data: &Vec<u8>) {
+pub fn CreateMessage(message: &mut Vec<u8>, message_type:MessageType, seqNum:u8, peerID:u8, payloadLength:u16, data: &Vec<u8>) {
     if(message.len() < (HeaderSize + payloadLength as usize) || data.len() != payloadLength as usize) {
         println!("Message length is wrong!");
         return;
@@ -39,7 +39,7 @@ pub fn CreateMessage(message: &mut Vec<u8>, message_type:MessageType, chunkNum:u
     message[0] = ProtocolID;
     message[1] = ProtocolVersion;
     message[2] = message_type as u8;
-    message[3] = chunkNum;
+    message[3] = seqNum;
     message[4] = peerID;
     message[5..7].copy_from_slice(payloadLength.to_be_bytes().as_ref());
     message[(HeaderSize as usize)..(HeaderSize + payloadLength as usize)].copy_from_slice(data);
