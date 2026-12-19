@@ -263,11 +263,12 @@ fn main() {
 
                         /* region CHUNK_REQUEST */
                         if buffer[2] == protocol::MessageType::CHUNK_REQUEST as u8 {
-                            let payloadSize = ((buffer[5] as u16) << 8) | buffer[6] as u16;
-                            thread_signalingOverheadBytes.fetch_add((protocol::HeaderSize + payloadSize as usize) as u64, Ordering::SeqCst);
-
                             let peerID = buffer[4];
                             let chunkNumber = buffer[protocol::HeaderSize];
+
+                            if(!HaveChunk(&thread_chunkBitMap.lock().unwrap(), chunkNumber)) {continue;}
+                            let payloadSize = ((buffer[5] as u16) << 8) | buffer[6] as u16;
+                            thread_signalingOverheadBytes.fetch_add((protocol::HeaderSize + payloadSize as usize) as u64, Ordering::SeqCst);
 
                             let mut message = vec![0u8; protocol::HeaderSize + 1 + protocol::ChunkSize];
                             let mut data = thread_data.lock().unwrap()[chunkNumber as usize].to_vec();
@@ -353,7 +354,7 @@ fn main() {
                                 // Update RTT
                                 let mut peer_vec = std::mem::take(&mut *guard_peers).into_vec();
                                 if let Some(Reverse(peer)) = peer_vec.iter_mut().find(|Reverse(p)| p.id == peerID) {
-                                    if(peerID == expectedID && buffer[3] == expectedSeqNum) {
+                                    if(peer.rtt < u32::MAX && peerID == expectedID && buffer[3] == expectedSeqNum) {
                                         peer.rtt = ((1.0 - protocol::alpha) * peer.rtt as f64 + protocol::alpha * Duration::from(responseTime - requestTime).as_micros() as f64) as u32;
                                     }
                                     peer.consecutiveTimeouts = 0;
@@ -542,7 +543,7 @@ fn main() {
             /* endregion */
 
             /* region Sending FRIS */
-            /*let payloadSize = 36u16; // 2 + 2 + 2 + 2 + 2 + 2 + 8 + 8 + 8
+            let payloadSize = 40u16; // 2 + 2 + 2 + 2 + 2 + 2 + 8 + 8 + 8 + 4
             let mut message = vec![0u8; protocol::HeaderSize + payloadSize as usize];
             let mut payload = vec![0u8; payloadSize as usize];
             payload[0..2].copy_from_slice(requestsSentToServer.to_be_bytes().as_ref());
@@ -554,9 +555,17 @@ fn main() {
             payload[12..20].copy_from_slice(signalingOverheadBytes.load(Ordering::SeqCst).to_be_bytes().as_ref());
             payload[20..28].copy_from_slice(chunkDataMessageBytes.load(Ordering::SeqCst).to_be_bytes().as_ref());
             payload[28..36].copy_from_slice(timeTaken.to_be_bytes().as_ref());
-            protocol::CreateMessage(&mut message, protocol::MessageType::FRIS, nextSeqNum(), peerId, payloadSize, &payload);*/
-            let mut message = vec![0u8; protocol::HeaderSize];
-            protocol::CreateMessage(&mut message, protocol::MessageType::FRIS, nextSeqNum(), myPeerID, 0, &vec![]);
+
+            let mut mean_rtt_per_peer: u32 = 0;
+            for peer in &peersSnapshot {
+                mean_rtt_per_peer += peer.rtt;
+            }
+            mean_rtt_per_peer = mean_rtt_per_peer / peersSnapshot.len() as u32;
+            payload[36..40].copy_from_slice(mean_rtt_per_peer.to_be_bytes().as_ref());
+
+            protocol::CreateMessage(&mut message, protocol::MessageType::FRIS, nextSeqNum(), myPeerID, payloadSize, &payload);
+            /*let mut message = vec![0u8; protocol::HeaderSize];
+            protocol::CreateMessage(&mut message, protocol::MessageType::FRIS, nextSeqNum(), myPeerID, 0, &vec![]);*/
             while(!done.load(Ordering::SeqCst)) {
                 match socket.send_to(&*message, serverAddr) {
                     _ => {}
