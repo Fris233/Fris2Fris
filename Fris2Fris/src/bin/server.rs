@@ -93,28 +93,30 @@ fn main() {
     let startSignalThread = thread::spawn(move || {
         while(!thread_started.load(Ordering::SeqCst)) {thread::sleep(Duration::from_millis(5));}
         loop {
-            let mut guard_peers = thread_peers.lock().unwrap();
-            let peerCount = guard_peers.len();
-            for i in 0..peerCount {
-                if (guard_peers[i].started || guard_peers[i].lastSentStartSignal.elapsed().as_millis() < protocol::Timeout as u128) { continue; }
-
-                let payloadSize: u16 = peerCount as u16 * 7;
-
-                let mut message = vec![0; protocol::HeaderSize + payloadSize as usize];
-                let mut data = vec![0; payloadSize as usize];
+            {
+                let mut guard_peers = thread_peers.lock().unwrap();
+                let peerCount = guard_peers.len();
                 for i in 0..peerCount {
-                    data[i * 7] = guard_peers[i].id;
-                    data[i * 7 + 1..i * 7 + 7].copy_from_slice(guard_peers[i].addr[0..6].as_ref());
+                    if (guard_peers[i].started || guard_peers[i].lastSentStartSignal.elapsed().as_millis() < protocol::Timeout as u128) { continue; }
+
+                    let payloadSize: u16 = peerCount as u16 * 7;
+
+                    let mut message = vec![0; protocol::HeaderSize + payloadSize as usize];
+                    let mut data = vec![0; payloadSize as usize];
+                    for i in 0..peerCount {
+                        data[i * 7] = guard_peers[i].id;
+                        data[i * 7 + 1..i * 7 + 7].copy_from_slice(guard_peers[i].addr[0..6].as_ref());
+                    }
+
+                    protocol::CreateMessage(&mut message, protocol::MessageType::START_SIGNAL, nextSeqNum(), 0, payloadSize, &data);
+
+                    AwaitRateLimit(&thread_rateLimiter, message.len() as u64);
+
+                    thread_listener.send_to(&*message, SocketAddr::new(IpAddr::V4(Ipv4Addr::new(guard_peers[i].addr[0], guard_peers[i].addr[1], guard_peers[i].addr[2], guard_peers[i].addr[3])),
+                                                                       ((guard_peers[i].addr[4] as u16) << 8) | guard_peers[i].addr[5] as u16)).unwrap();
+                    guard_peers[i].lastSentStartSignal = Instant::now();
+                    //println!("Sent Start Signal to peer {}!", guard_peers[i].id);
                 }
-
-                protocol::CreateMessage(&mut message, protocol::MessageType::START_SIGNAL, nextSeqNum(), 0, payloadSize, &data);
-
-                AwaitRateLimit(&thread_rateLimiter, message.len() as u64);
-
-                thread_listener.send_to(&*message, SocketAddr::new(IpAddr::V4(Ipv4Addr::new(guard_peers[i].addr[0], guard_peers[i].addr[1], guard_peers[i].addr[2], guard_peers[i].addr[3])),
-                                                                   ((guard_peers[i].addr[4] as u16) << 8) | guard_peers[i].addr[5] as u16)).unwrap();
-                guard_peers[i].lastSentStartSignal = Instant::now();
-                //println!("Sent Start Signal to peer {}!", guard_peers[i].id);
             }
             thread::sleep(Duration::from_millis(5));
         }
