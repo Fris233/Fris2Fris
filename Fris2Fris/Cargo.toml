@@ -7,3 +7,4 @@ edition = "2024"
 rand = "0.10.3"
 rand_chacha = "0.10.0"
 ratelimit = "2.0.0"
+csv = { version = "1.4.0", features = [] }
