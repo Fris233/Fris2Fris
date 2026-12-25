@@ -504,7 +504,7 @@ fn main() {
         guard_pool_vec.shuffle(&mut rng);
     }
 
-    /* region Requesting and Receiving Chunks */
+    /* region Requesting Chunks */
     loop {
         let peersSnapshot: Vec<Peer> = {
             let guard_peers = peers.lock().unwrap();

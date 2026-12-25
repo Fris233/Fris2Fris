@@ -113,7 +113,6 @@ fn main() {
     let rateLimiter = Arc::new(Ratelimiter::builder(6250).build().unwrap());
     let thread_rateLimiter = Arc::clone(&rateLimiter);
 
-
     let mut numberOfChunksSent: u16 = 0;
 
     let mut started = Arc::new(AtomicBool::new(false));
@@ -148,7 +147,7 @@ fn main() {
                     let mut data = vec![0; payloadSize as usize];
                     for i in 0..peerCount {
                         data[i * 7] = guard_peers[i].id;
-                        data[i * 7 + 1..i * 7 + 7].copy_from_slice(guard_peers[i].addr[0..6].as_ref());
+                        data[(i * 7 + 1)..(i * 7 + 7)].copy_from_slice(guard_peers[i].addr[0..6].as_ref());
                     }
 
                     protocol::CreateMessage(&mut message, protocol::MessageType::START_SIGNAL, nextSeqNum(), 0, payloadSize, &data);
@@ -157,6 +156,7 @@ fn main() {
 
                     thread_listener.send_to(&*message, SocketAddr::new(IpAddr::V4(Ipv4Addr::new(guard_peers[i].addr[0], guard_peers[i].addr[1], guard_peers[i].addr[2], guard_peers[i].addr[3])),
                                                                        ((guard_peers[i].addr[4] as u16) << 8) | guard_peers[i].addr[5] as u16)).unwrap();
+                    
                     guard_peers[i].lastSentStartSignal = Instant::now();
                     //println!("Sent Start Signal to peer {}!", guard_peers[i].id);
                 }
