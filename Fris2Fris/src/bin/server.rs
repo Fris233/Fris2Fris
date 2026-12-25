@@ -4,9 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use ratelimit::Ratelimiter;
-use rand::{SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use rand_chacha::rand_core::Rng;
+use rand_chacha::rand_core::{Rng, SeedableRng};
 use Fris2Fris::protocol;
 use csv::Writer;
 
