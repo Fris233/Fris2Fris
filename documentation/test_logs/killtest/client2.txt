@@ -1,0 +1,54 @@
+Sent Handshake!
+Received Handshake Response from 127.0.0.1:9000
+Peer ID: 2
+Received Start Signal from 127.0.0.1:9000
+Received Heartbeat_Response from peer 3, RTT = 0.02400 ms!
+Received Heartbeat_Response from peer 1, RTT = 0.04500 ms!
+Received Heartbeat_Response from peer 4, RTT = 0.03400 ms!
+REACHED_50_PERCENT (pid=89524)
+[fris@frisOS-arch linux]$ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

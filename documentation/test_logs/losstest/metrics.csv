@@ -1,0 +1,13 @@
+metric \ Peer,2,3,4,1
+Requests Sent to Server,43,48,58,163
+Requests Sent to Peers,237,242,236,112
+Chunks Uploaded,159,74,193,354
+Chunks From Server,35,41,52,154
+Chunks From Peers,221,215,204,102
+Signaling Overhead Bytes,63350,62626,64137,65748
+Chunk Data Message Bytes,9960,7920,10776,14640
+completion_time_ms,10078,10079,10532,10538
+p2p_transfer_ratio,0.86328125,0.83984375,0.796875,0.3984375
+duplicate_chunk_count,0,0,0,0
+signaling_overhead,6.360441767068273,7.9073232323232325,5.9518374164810695,4.490983606557377
+mean_rtt_per_peer,0.046,0.06,0.03,0.081
