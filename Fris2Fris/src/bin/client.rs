@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::{io, thread};
 use std::time::{Duration, Instant};
 use rand::seq::SliceRandom;
+use rand_chacha::ChaCha8Rng;
+use rand_chacha::rand_core::SeedableRng;
 use Fris2Fris::protocol;
 use Fris2Fris::protocol::ChunkSize;
 
@@ -497,8 +499,9 @@ fn main() {
     /* endregion */
 
     {
+        let mut rng = ChaCha8Rng::seed_from_u64(233);
         let mut guard_pool_vec = pool_vec.lock().unwrap();
-        guard_pool_vec.shuffle(&mut rand::rng());
+        guard_pool_vec.shuffle(&mut rng);
     }
 
     /* region Requesting and Receiving Chunks */
