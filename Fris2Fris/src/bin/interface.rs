@@ -9,33 +9,80 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TestMode {
     Base,
-    Delay,
+    Delay([u32; 4]),
     Kill,
-    Loss,
+    Loss(u32),
 }
 
 impl TestMode {
-    fn parse(input: &str) -> Option<Self> {
-        match input.trim().to_ascii_lowercase().as_str() {
-            "1" | "base" | "basetest" => Some(Self::Base),
-            "2" | "delay" | "delaytest" => Some(Self::Delay),
-            "3" | "kill" | "killtest" => Some(Self::Kill),
-            "4" | "loss" | "losstest" => Some(Self::Loss),
-            _ => None,
+    fn parse_line(input: &str) -> Result<Option<Self>, String> {
+        let parts: Vec<&str> = input.split_whitespace().collect();
+        let Some((&cmd, args)) = parts.split_first() else {
+            return Ok(None);
+        };
+
+        match cmd.to_ascii_lowercase().as_str() {
+            "1" | "base" | "basetest" => {
+                if !args.is_empty() {
+                    return Err("basetest does not take arguments".to_string());
+                }
+                Ok(Some(Self::Base))
+            }
+            "2" | "delay" | "delaytest" => {
+                if args.is_empty() {
+                    return Ok(Some(Self::Delay([100, 20, 0, 0])));
+                }
+                if args.len() != 4 {
+                    return Err(
+                        "delaytest expects 4 delays (e.g. `delaytest 100 20 0 0`) or no args".to_string(),
+                    );
+                }
+                let mut delays = [0u32; 4];
+                for (i, tok) in args.iter().enumerate() {
+                    delays[i] = tok
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid delay value '{}'", tok))?;
+                }
+                Ok(Some(Self::Delay(delays)))
+            }
+            "3" | "kill" | "killtest" => {
+                if !args.is_empty() {
+                    return Err("killtest does not take arguments".to_string());
+                }
+                Ok(Some(Self::Kill))
+            }
+            "4" | "loss" | "losstest" => {
+                if args.is_empty() {
+                    return Ok(Some(Self::Loss(5)));
+                }
+                if args.len() != 1 {
+                    return Err(
+                        "losstest expects 1 loss percentage (e.g. `losstest 5`) or no args".to_string(),
+                    );
+                }
+                let pct = args[0]
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid loss value '{}'", args[0]))?;
+                Ok(Some(Self::Loss(pct)))
+            }
+            _ => Err(format!(
+                "Unknown command '{}'. Use: basetest, losstest [pct], delaytest [d1 d2 d3 d4], killtest, clear, exit",
+                cmd
+            )),
         }
     }
 
     fn slug(self) -> &'static str {
         match self {
             Self::Base => "basetest",
-            Self::Delay => "delaytest",
+            Self::Delay(_) => "delaytest",
             Self::Kill => "killtest",
-            Self::Loss => "losstest",
+            Self::Loss(_) => "losstest",
         }
     }
 
     fn needs_netem(self) -> bool {
-        matches!(self, Self::Delay | Self::Loss)
+        matches!(self, Self::Delay(_) | Self::Loss(_))
     }
 }
 
@@ -121,43 +168,102 @@ fn setup_netem(mode: TestMode) -> bool {
     }
 
     let script = match mode {
-        TestMode::Loss => format!(
+        TestMode::Loss(pct) => format!(
             "modprobe sch_netem 2>/dev/null || true; \
              {tc} qdisc del dev lo root 2>/dev/null || true; \
-             {tc} qdisc add dev lo root netem loss 5%"
+             {tc} qdisc add dev lo root netem loss {pct}%"
         ),
-        TestMode::Delay => format!(
+        TestMode::Delay(delays) => format!(
             "modprobe sch_netem sch_htb cls_u32 2>/dev/null || true; \
              {tc} qdisc del dev lo root 2>/dev/null || true; \
              {tc} qdisc add dev lo root handle 1: htb default 10 && \
              {tc} class add dev lo parent 1: classid 1:10 htb rate 1000mbit && \
              {tc} class add dev lo parent 1: classid 1:20 htb rate 1000mbit && \
-             {tc} qdisc add dev lo parent 1:20 handle 20: netem delay 100ms && \
+             {tc} qdisc add dev lo parent 1:20 handle 20: netem delay {}ms && \
              {tc} class add dev lo parent 1: classid 1:30 htb rate 1000mbit && \
-             {tc} qdisc add dev lo parent 1:30 handle 30: netem delay 20ms"
+             {tc} qdisc add dev lo parent 1:30 handle 30: netem delay {}ms",
+            delays[0], delays[1]
         ),
         TestMode::Base | TestMode::Kill => unreachable!(),
     };
 
     match run_sudo_sh(&script) {
         Ok(()) => {
-            println!("[netem] Applied kernel qdisc for {}.", mode.slug());
+            match mode {
+                TestMode::Loss(pct) => println!("[netem] Applied {pct}% loss qdisc on lo."),
+                TestMode::Delay(delays) => {
+                    println!("[netem] Applied HTB+netem qdisc on lo (delays={delays:?}ms).")
+                }
+                _ => {}
+            }
             true
         }
         Err(err) => {
             eprintln!("[netem] Kernel tc failed on this host: {err}");
-            if mode == TestMode::Delay {
+            if let TestMode::Delay(delays) = mode {
+                let avg = (delays.iter().sum::<u32>() / 4).max(1);
                 let fallback = format!(
-                    "{tc} qdisc del dev lo root 2>/dev/null || true; {tc} qdisc add dev lo root netem delay 50ms"
+                    "{tc} qdisc del dev lo root 2>/dev/null || true; {tc} qdisc add dev lo root netem delay {avg}ms"
                 );
                 if run_sudo_sh(&fallback).is_ok() {
-                    eprintln!("[netem] Fell back to root netem delay 50ms.");
+                    eprintln!("[netem] Fell back to root netem delay {avg}ms.");
                     return true;
                 }
             }
             eprintln!("[netem] Continuing with app-level fallback env vars.");
             false
         }
+    }
+}
+
+#[cfg(unix)]
+fn attach_client_delay_filter(class_id: &str, seen_ports: &mut Vec<String>) {
+    let Some(tc) = find_tc() else {
+        return;
+    };
+    if !Command::new("sudo")
+        .args(["-n", "true"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    let mut found_port: Option<String> = None;
+    for _ in 0..30 {
+        if let Ok(out) = Command::new("sudo").args(["-n", "ss", "-tunap"]).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if !line.contains("users:((\"client\"") {
+                    continue;
+                }
+                if let Some(peer) = line.split_whitespace().nth(4) {
+                    if let Some(port) = peer.rsplit(':').next() {
+                        if port != "9000"
+                            && port.chars().all(|c| c.is_ascii_digit())
+                            && !seen_ports.iter().any(|p| p == port)
+                        {
+                            found_port = Some(port.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if found_port.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    if let Some(port) = found_port {
+        seen_ports.push(port.clone());
+        let script = format!(
+            "{tc} filter add dev lo protocol ip parent 1:0 prio 1 u32 match ip sport {port} 0xffff flowid {class_id} 2>/dev/null || true; \
+             {tc} filter add dev lo protocol ip parent 1:0 prio 1 u32 match ip dport {port} 0xffff flowid {class_id} 2>/dev/null || true"
+        );
+        let _ = Command::new("sudo").args(["-n", "sh", "-c", &script]).status();
     }
 }
 
@@ -168,17 +274,17 @@ fn shell_quote(s: &str) -> String {
 fn build_run_cmd(mode: TestMode, role: &str, client_idx: Option<u8>, kernel_netem_ok: bool) -> String {
     let mut env_parts = Vec::new();
     match mode {
-        TestMode::Kill if client_idx == Some(2) => env_parts.push("KILL_AT_HALF=1".to_string()),
-        TestMode::Delay if !kernel_netem_ok => {
-            let ms = match client_idx {
-                Some(1) => "100",
-                Some(2) => "20",
-                _ => "0",
-            };
+        TestMode::Kill if role == "server" || client_idx == Some(2) => {
+            env_parts.push("KILL_AT_HALF=1".to_string())
+        }
+        TestMode::Delay(delays) if !kernel_netem_ok => {
+            let ms = client_idx
+                .and_then(|i| delays.get((i - 1) as usize).copied())
+                .unwrap_or(0);
             env_parts.push(format!("SIM_DELAY_MS={ms}"));
         }
-        TestMode::Loss if !kernel_netem_ok => {
-            env_parts.push("SIM_LOSS_PCT=5".to_string());
+        TestMode::Loss(pct) if !kernel_netem_ok => {
+            env_parts.push(format!("SIM_LOSS_PCT={pct}"));
         }
         _ => {}
     }
@@ -353,19 +459,17 @@ fn spawn_background_fallback(
     let mut cmd = Command::new(exe);
     cmd.current_dir(dir);
     match mode {
-        TestMode::Kill if client_idx == Some(2) => {
+        TestMode::Kill if role == "server" || client_idx == Some(2) => {
             cmd.env("KILL_AT_HALF", "1");
         }
-        TestMode::Delay => {
-            let ms = match client_idx {
-                Some(1) => "100",
-                Some(2) => "20",
-                _ => "0",
-            };
-            cmd.env("SIM_DELAY_MS", ms);
+        TestMode::Delay(delays) => {
+            let ms = client_idx
+                .and_then(|i| delays.get((i - 1) as usize).copied())
+                .unwrap_or(0);
+            cmd.env("SIM_DELAY_MS", ms.to_string());
         }
-        TestMode::Loss => {
-            cmd.env("SIM_LOSS_PCT", "5");
+        TestMode::Loss(pct) => {
+            cmd.env("SIM_LOSS_PCT", pct.to_string());
         }
         _ => {}
     }
@@ -390,6 +494,8 @@ fn run_test(dir: &Path, mode: TestMode) {
 
     #[cfg(unix)]
     let mut chosen_term: Option<String> = None;
+    #[cfg(unix)]
+    let mut seen_ports: Vec<String> = Vec::new();
 
     let tasks: Vec<(&str, &str, String, Option<u8>)> = vec![
         (
@@ -431,8 +537,20 @@ fn run_test(dir: &Path, mode: TestMode) {
             const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
             let mut cmd = Command::new(bin_path(dir, role));
             cmd.current_dir(dir).creation_flags(CREATE_NEW_CONSOLE);
-            if mode == TestMode::Kill && *client_idx == Some(2) {
-                cmd.env("KILL_AT_HALF", "1");
+            match mode {
+                TestMode::Kill if *role == "server" || *client_idx == Some(2) => {
+                    cmd.env("KILL_AT_HALF", "1");
+                }
+                TestMode::Delay(delays) => {
+                    let ms = client_idx
+                        .and_then(|i| delays.get((i - 1) as usize).copied())
+                        .unwrap_or(0);
+                    cmd.env("SIM_DELAY_MS", ms.to_string());
+                }
+                TestMode::Loss(pct) => {
+                    cmd.env("SIM_LOSS_PCT", pct.to_string());
+                }
+                _ => {}
             }
             let _ = cmd.spawn();
         }
@@ -445,6 +563,15 @@ fn run_test(dir: &Path, mode: TestMode) {
             };
             if !open_window_unix(dir, title, run_cmd, idx == 0, &mut chosen_term) {
                 spawn_background_fallback(dir, role, &log_name, mode, *client_idx);
+            }
+            if kernel_netem_ok {
+                if let TestMode::Delay(_) = mode {
+                    match *client_idx {
+                        Some(1) => attach_client_delay_filter("1:20", &mut seen_ports),
+                        Some(2) => attach_client_delay_filter("1:30", &mut seen_ports),
+                        _ => {}
+                    }
+                }
             }
         }
 
@@ -475,12 +602,16 @@ fn main() {
     }
 
     println!("Fris2Fris test runner ready in {}", dir.display());
-    println!("Commands: basetest | losstest | delaytest | killtest | clear | exit");
+    println!("Commands: basetest | losstest [pct] | delaytest [d1 d2 d3 d4] | killtest | clear | exit");
 
     // Optional single initial test if passed on CLI, then continue waiting for input.
-    if let Some(first) = env::args().nth(1) {
-        if let Some(mode) = TestMode::parse(&first) {
-            run_test(&dir, mode);
+    let cli_args: Vec<String> = env::args().skip(1).collect();
+    if !cli_args.is_empty() {
+        let joined = cli_args.join(" ");
+        match TestMode::parse_line(&joined) {
+            Ok(Some(mode)) => run_test(&dir, mode),
+            Ok(None) => {}
+            Err(err) => eprintln!("{err}"),
         }
     }
 
@@ -506,16 +637,11 @@ fn main() {
                         clear_lo_netem();
                         println!("Cleared loopback netem (if permitted).");
                     }
-                    _ => {
-                        if let Some(mode) = TestMode::parse(cmd) {
-                            run_test(&dir, mode);
-                        } else {
-                            println!(
-                                "Unknown command '{}'. Use: basetest, losstest, delaytest, killtest, clear, exit",
-                                cmd
-                            );
-                        }
-                    }
+                    _ => match TestMode::parse_line(cmd) {
+                        Ok(Some(mode)) => run_test(&dir, mode),
+                        Ok(None) => {}
+                        Err(err) => println!("{err}"),
+                    },
                 }
             }
             Err(e) => {
