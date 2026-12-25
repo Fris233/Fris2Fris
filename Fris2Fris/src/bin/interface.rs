@@ -1,8 +1,8 @@
 use std::env;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -86,6 +86,166 @@ impl TestMode {
     }
 }
 
+struct ActiveCapture {
+    child: Child,
+    path: PathBuf,
+    #[cfg(unix)]
+    used_sudo: bool,
+}
+
+fn is_process_alive(child: &mut Child) -> bool {
+    match child.try_wait() {
+        Ok(Some(_)) => false,
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+fn start_pcap_capture(dir: &Path, _mode: TestMode) -> Option<ActiveCapture> {
+    let path = dir.join("trace.pcap");
+    let err_path = dir.join("pcap.err");
+    let _ = File::create(&path);
+
+    #[cfg(unix)]
+    {
+        let has_tcpdump = Command::new("sh")
+            .args(["-c", "command -v tcpdump >/dev/null 2>&1"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        let use_sudo = Command::new("sudo")
+            .args(["-n", "true"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        if has_tcpdump {
+            for iface in ["lo", "any"] {
+                let err_file = File::create(&err_path).ok();
+                let stderr_cfg = err_file
+                    .and_then(|f| f.try_clone().ok())
+                    .map(Stdio::from)
+                    .unwrap_or_else(Stdio::null);
+
+                let mut cmd = if use_sudo {
+                    let mut c = Command::new("sudo");
+                    c.args(["-n", "tcpdump"]);
+                    c
+                } else {
+                    Command::new("tcpdump")
+                };
+
+                if let Ok(mut child) = cmd
+                    .args(["-i", iface, "-U", "-n", "-w"])
+                    .arg(&path)
+                    .arg("udp")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(stderr_cfg)
+                    .spawn()
+                {
+                    thread::sleep(Duration::from_millis(300));
+                    if is_process_alive(&mut child) {
+                        println!(
+                            "[pcap] Capturing UDP on {iface} -> {}",
+                            path.display()
+                        );
+                        return Some(ActiveCapture {
+                            child,
+                            path,
+                            used_sudo: use_sudo,
+                        });
+                    }
+                }
+            }
+        }
+
+        for iface in ["lo", "any"] {
+            if let Ok(mut child) = Command::new("dumpcap")
+                .args(["-i", iface, "-f", "udp", "-w"])
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                thread::sleep(Duration::from_millis(300));
+                if is_process_alive(&mut child) {
+                    println!(
+                        "[pcap] Capturing UDP on {iface} (dumpcap) -> {}",
+                        path.display()
+                    );
+                    return Some(ActiveCapture {
+                        child,
+                        path,
+                        used_sudo: false,
+                    });
+                }
+            }
+        }
+
+        eprintln!(
+            "[pcap] Failed to start capture; see {}",
+            err_path.display()
+        );
+        None
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = &err_path;
+        let dumpcap_candidates = [
+            PathBuf::from("dumpcap.exe"),
+            PathBuf::from(r"C:\Program Files\Wireshark\dumpcap.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\Wireshark\dumpcap.exe"),
+        ];
+
+        for bin in dumpcap_candidates {
+            if let Ok(mut child) = Command::new(&bin)
+                .args(["-i", r"\Device\NPF_Loopback", "-f", "udp", "-w"])
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                thread::sleep(Duration::from_millis(300));
+                if is_process_alive(&mut child) {
+                    println!("[pcap] Capturing UDP on Loopback -> {}", path.display());
+                    return Some(ActiveCapture { child, path });
+                }
+            }
+        }
+
+        eprintln!("[pcap] Skipped: Wireshark/Npcap `dumpcap.exe` not found on Windows.");
+        None
+    }
+}
+
+fn stop_pcap_capture(capture: &mut Option<ActiveCapture>) {
+    if let Some(mut cap) = capture.take() {
+        #[cfg(unix)]
+        {
+            let pid = cap.child.id().to_string();
+            if cap.used_sudo {
+                let _ = Command::new("sudo")
+                    .args(["-n", "pkill", "-INT", "-P", &pid])
+                    .status();
+                let _ = Command::new("sudo")
+                    .args(["-n", "kill", "-INT", &pid])
+                    .status();
+            } else {
+                let _ = Command::new("kill").args(["-INT", &pid]).status();
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        let _ = cap.child.kill();
+        let _ = cap.child.wait();
+        println!("[pcap] Saved trace to {}", cap.path.display());
+    }
+}
+
 fn exe_dir() -> PathBuf {
     env::current_exe()
         .ok()
@@ -102,7 +262,7 @@ fn bin_path(dir: &Path, name: &str) -> PathBuf {
 
 #[cfg(unix)]
 fn is_wsl() -> bool {
-    fs::read_to_string("/proc/version")
+    std::fs::read_to_string("/proc/version")
         .map(|s| {
             let l = s.to_ascii_lowercase();
             l.contains("microsoft") || l.contains("wsl")
@@ -486,11 +646,15 @@ fn spawn_background_fallback(
     let _ = cmd.spawn();
 }
 
-fn run_test(dir: &Path, mode: TestMode) {
+fn run_test(dir: &Path, mode: TestMode, active_capture: &mut Option<ActiveCapture>) {
+    stop_pcap_capture(active_capture);
+
     #[cfg(unix)]
     let kernel_netem_ok = setup_netem(mode);
     #[cfg(not(unix))]
     let kernel_netem_ok = false;
+
+    *active_capture = start_pcap_capture(dir, mode);
 
     #[cfg(unix)]
     let mut chosen_term: Option<String> = None;
@@ -534,6 +698,7 @@ fn run_test(dir: &Path, mode: TestMode) {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
+            let _ = (title, run_cmd);
             const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
             let mut cmd = Command::new(bin_path(dir, role));
             cmd.current_dir(dir).creation_flags(CREATE_NEW_CONSOLE);
@@ -592,6 +757,7 @@ fn run_test(dir: &Path, mode: TestMode) {
 
 fn main() {
     let dir = exe_dir();
+    let mut active_capture: Option<ActiveCapture> = None;
 
     for req in ["server", "client"] {
         let p = bin_path(&dir, req);
@@ -609,7 +775,7 @@ fn main() {
     if !cli_args.is_empty() {
         let joined = cli_args.join(" ");
         match TestMode::parse_line(&joined) {
-            Ok(Some(mode)) => run_test(&dir, mode),
+            Ok(Some(mode)) => run_test(&dir, mode, &mut active_capture),
             Ok(None) => {}
             Err(err) => eprintln!("{err}"),
         }
@@ -624,21 +790,28 @@ fn main() {
 
         let mut line = String::new();
         match stdin.read_line(&mut line) {
-            Ok(0) => break, // EOF (Ctrl+D)
+            Ok(0) => {
+                stop_pcap_capture(&mut active_capture);
+                break; // EOF (Ctrl+D)
+            }
             Ok(_) => {
                 let cmd = line.trim();
                 if cmd.is_empty() {
                     continue;
                 }
                 match cmd.to_ascii_lowercase().as_str() {
-                    "exit" | "quit" | "q" => break,
+                    "exit" | "quit" | "q" => {
+                        stop_pcap_capture(&mut active_capture);
+                        break;
+                    }
                     "clear" | "stop" => {
+                        stop_pcap_capture(&mut active_capture);
                         #[cfg(unix)]
                         clear_lo_netem();
                         println!("Cleared loopback netem (if permitted).");
                     }
                     _ => match TestMode::parse_line(cmd) {
-                        Ok(Some(mode)) => run_test(&dir, mode),
+                        Ok(Some(mode)) => run_test(&dir, mode, &mut active_capture),
                         Ok(None) => {}
                         Err(err) => println!("{err}"),
                     },
@@ -646,6 +819,7 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("Failed to read input: {e}");
+                stop_pcap_capture(&mut active_capture);
                 break;
             }
         }
