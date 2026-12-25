@@ -499,7 +499,7 @@ fn main() {
     /* endregion */
 
     {
-        let mut rng = ChaCha8Rng::seed_from_u64(myPeerID);
+        let mut rng = ChaCha8Rng::seed_from_u64(myPeerID as u64);
         let mut guard_pool_vec = pool_vec.lock().unwrap();
         guard_pool_vec.shuffle(&mut rng);
     }
