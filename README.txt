@@ -1,9 +1,9 @@
 # Fris2Fris
 
-A prebuilt version for both windows and linux exists. Download and extract the zip file and run the interface.
+A prebuilt version for both windows and linux is provided. Download and extract the zip file and run the interface.
 (Note: delaytest and losstest don't work on windows, you can however run the linux files through wsl)
 
-If for some reason, it doesn't work for you, build it for yourself as described below:
+If, for some reason, it doesn't work for you, build it for yourself as described below:
 
 Steps to run:
   1- Install rust (make sure by running 'cargo --version' in your terminal)
@@ -16,4 +16,9 @@ Steps to run:
 
   5- You will now have executable files in your target/release/ folder for both server, client, and interface.
   6- run the interface, and write whatever test you want.
+      Examples:
+        basetest
+        killtest
+        delaytest d1 d2 d3 d4 (delays 1 to 4 are optional with defaults [100, 20, 0, 0])
+        losstest l (l is optional with default 5)
   7- Watch the chunks fly!
