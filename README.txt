@@ -1,6 +1,9 @@
 # Fris2Fris
 
-A prebuilt version for windows is in the releases section (a zip folder containing both client.exe and server.exe and batch script that runs the base case)
+A prebuilt version for both windows and linux exists. Download and extract the zip file and run the interface.
+(Note: delaytest and losstest don't work on windows, you can however run the linux files through wsl)
+
+If for some reason, it doesn't work for you, build it for yourself as described below:
 
 Steps to run:
   1- Install rust (make sure by running 'cargo --version' in your terminal)
@@ -9,11 +12,8 @@ Steps to run:
   4- Open terminal from that folder and run:
       cargo build --release --bin server
       cargo build --release --bin client
+      cargo build --release --bin interface
 
-  5- You will now have executable files in your target/release/ folder for both server and client.
-  6- run the server and at least 4 clients.
+  5- You will now have executable files in your target/release/ folder for both server, client, and interface.
+  6- run the interface, and write whatever test you want.
   7- Watch the chunks fly!
-
-
-Video Showcase:
-https://drive.google.com/drive/folders/1BGz3fkXRPdqToM01s_hZA3Mx5bBVQTpt?usp=sharing
