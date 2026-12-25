@@ -268,7 +268,7 @@ fn main() {
                                 timeTaken: u64::from_be_bytes(buffer[28..36].try_into().unwrap()),
                                 mean_rtt_per_peers: u32::from_be_bytes(buffer[36..40].try_into().unwrap())
                             });
-                            if(metrics.len() == peerLength) {
+                            if(metrics.len() == peerLength || (std::env::var_os("KILL_AT_HALF").is_some() && metrics.len() == peerLength - 1)) {
                                 SaveMetricsToCSV(&metrics, "./metrics.csv")
                             }
                         }
